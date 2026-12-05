@@ -199,18 +199,22 @@ flowchart TB
 
 ## 与其他组件的关系
 
-以下是职责划分与组合方向。本仓当前尚未完成这些集成；独立使用不要求同时部署表中的其他组件。
+以下区分已有公共机制和未来组合方向。R2/R3 的实现与验证以本仓合同和记录为准；两个新组件仍处于初始化阶段，尚未接入。独立使用不要求同时部署表中的其他组件。
 
-| 组件 | 主要职责与本仓关系 |
-| --- | --- |
-| **infra-model-runtime** | 管理模型选择、协议适配、调用状态、预算、并发、取消与恢复 |
-| 应用或 Agent | 组织材料与上下文，定义外发许可和业务准入，处理更正、引用、结果比较与最终采用 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存材料和成果的稳定身份、准确版本、内容与来源；可用于模型输入和输出的归档引用，调用状态仍由 Runtime 管理 |
-| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 在受控机器上执行获准任务并返回状态与证据；模型调用可由独立应用使用 Runtime，也可处于获准任务内部 |
-| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调目标、计划、执行、验证和接续；后续可按需要使用模型能力，任务推进和验收决定仍归 P |
-| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理知识候选、审查、版本、采用与反馈；模型可辅助生成候选，知识准入仍须遵循 K 的审查规则 |
+| 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
+| --- | --- | --- |
+| **infra-model-runtime** | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 本仓拥有逐调用事实与用量；调用完成不等于内容正确或业务采用 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 宿主可通过内容端口保存准确输入和输出；内容归档与 Runtime 调用账分别核对 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划经宿主模型端口消费 Runtime；Wiki 核心组织材料和有界生成步骤，调用器及账本不重复建设，接入待实现 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划为宿主提供指定版本的语义上下文；确定性语义查询无需强制调用模型，接入待实现 |
+| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 可由应用组织模型辅助候选；正式知识审查与生命周期归 K，不由模型响应自动触发 |
+| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 可按需接入模型执行；生产任务协调和验收归 P，逐调用身份/用量归 Runtime，具体适配另验 |
+| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行获准机器任务，返回原任务状态、结果与封存证据 | 负责受限机器执行；模型调用可独立发生，也可位于获准任务内部，不混同两类任务身份 |
+| [local-llm-cross-platform-benchmark](https://github.com/kongbu0621/local-llm-cross-platform-benchmark) | 保存限定条件下的模型实测、质量与性能记录及可复现依据 | 提供限定环境与任务下的模型评测参考；不能自动批准目标服务、参数能力或业务质量，专用接入未实现 |
 
 组件通过公共接口组合，各自保存其负责的状态和事实。Runtime 的调用完成、Ledger 的材料保存以及应用的业务验收，是需要分别核对的结果。
+
+新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
 
 ## 首版建设与验收
 
