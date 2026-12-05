@@ -1,5 +1,7 @@
 # infra-model-runtime
 
+2026-12-05 新增 [本地质量优先与商业三档策略候选](docs/QUALITY_COST_POLICY.md)，基于当前 main `89f7c31946427ef404be7e611f9e8bce5a153146`：明确宿主全任务策略与 Runtime 参数/调用账分责、静态默认/动态切换、原请求冻结、受控升级及完整消耗。当前严格配置未实现推理参数映射；新增 QC-01～10 全为 NOT_RUN。原 R1–R3 合同与运行代码保持，随实际消费者需求增量交付，不以完整并发/Agent 为前置；本轮不安装、部署或自动合并。下方安装/接入状态保留原记录时点。
+
 2026-11-27 [PR #8 再复核](docs/PR8_REVIEW.md)：按 SQLite 大小写语义拒绝 Runtime 保留名称冲突；完整源码 185 项、候选 wheel R3 44 项通过。运行源码 `7fe39a2`，候选未安装。
 
 2026-11-27 PR #7 已合并为 `5c73203`。本轮新增[已结束历史的预算接续候选](docs/R3_CLOSED_HISTORY.md)：不可变旧累计与新调用共同计费，历史请求/控制/载荷容量继续占用；宿主负责原历史封存，未决历史拒绝接管。原 R2 安装保持，未部署。下方此前轮次保留历史状态。
@@ -197,18 +199,23 @@ flowchart TB
 
 ## 与其他组件的关系
 
-以下是职责划分与组合方向。本仓当前尚未完成这些集成；独立使用不要求同时部署表中的其他组件。
+以下区分已有公共机制和未来组合方向。R2/R3 的实现与验证以本仓合同和记录为准；两个新组件仍处于初始化阶段，尚未接入。独立使用不要求同时部署表中的其他组件。
 
-| 组件 | 主要职责与本仓关系 |
-| --- | --- |
-| **infra-model-runtime** | 管理模型选择、协议适配、调用状态、预算、并发、取消与恢复 |
-| 应用或 Agent | 组织材料与上下文，定义外发许可和业务准入，处理更正、引用、结果比较与最终采用 |
-| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存材料和成果的稳定身份、准确版本、内容与来源；可用于模型输入和输出的归档引用，调用状态仍由 Runtime 管理 |
-| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 在受控机器上执行获准任务并返回状态与证据；模型调用可由独立应用使用 Runtime，也可处于获准任务内部 |
-| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调目标、计划、执行、验证和接续；后续可按需要使用模型能力，任务推进和验收决定仍归 P |
-| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理知识候选、审查、版本、采用与反馈；模型可辅助生成候选，知识准入仍须遵循 K 的审查规则 |
+| 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
+| --- | --- | --- |
+| **infra-model-runtime** | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 本仓拥有逐调用事实与用量；调用完成不等于内容正确或业务采用 |
+| 业务应用或 Agent | 选材许可、任务策略与持久接续、质量验收和最终采用 | 可委托 Wiki 核心执行有限配方，经宿主端口进入本仓；业务任务状态不转给生成库 |
+| [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 宿主可通过内容端口保存准确输入和输出；内容归档与 Runtime 调用账分别核对 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划经宿主模型端口消费 Runtime；Wiki 核心组织材料和有界生成步骤，调用器及账本不重复建设，接入待实现 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划为宿主提供指定版本的语义上下文；确定性语义查询无需强制调用模型，接入待实现 |
+| [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 可由应用组织模型辅助候选；正式知识审查与生命周期归 K，不由模型响应自动触发 |
+| [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 可按需接入模型执行；生产任务协调和验收归 P，逐调用身份/用量归 Runtime，具体适配另验 |
+| [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行获准机器任务，返回原任务状态、结果与封存证据 | 负责受限机器执行；模型调用可独立发生，也可位于获准任务内部，不混同两类任务身份 |
+| [local-llm-cross-platform-benchmark](https://github.com/kongbu0621/local-llm-cross-platform-benchmark) | 保存限定条件下的模型实测、质量与性能记录及可复现依据 | 提供限定环境与任务下的模型评测参考；不能自动批准目标服务、参数能力或业务质量，专用接入未实现 |
 
 组件通过公共接口组合，各自保存其负责的状态和事实。Runtime 的调用完成、Ledger 的材料保存以及应用的业务验收，是需要分别核对的结果。
+
+新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
 
 ## 首版建设与验收
 
@@ -225,13 +232,23 @@ flowchart TB
 
 推进顺序为：确定公共接口、配置与事务合同，抽取并独立安装串行核心及协议适配，由首个应用验证接入，再扩展按需路由、多模型并发与恢复，最后完成所声明范围的真实服务验收。各阶段的退出条件见[实施计划](docs/IMPLEMENTATION_PLAN.md)，保留准确版本、运行环境及未覆盖项。
 
-当前可从审阅源码构建 wheel，在本项目已有独立虚拟环境中安装；不要将候选包直接装进现有业务环境。构建工具和准确验收版本见 [R2 验证](docs/R2_VALIDATION.md)。
+当前审阅源码的包版本为 **`0.1.0a2`**，继续提供 R2 串行接口，并包含 R3 接缝；构建依赖以 [pyproject.toml](pyproject.toml) 为准。[R2 验证](docs/R2_VALIDATION.md)中的 `0.1.0a1` 是历史安装记录，不能用来选择当前构建产物。
+
+先核对当前 checkout 的来源提交，在仓库根目录使用本项目已有独立虚拟环境的 `python`。下列命令构建并替换该环境中的评估安装；业务环境的依赖升级另行处理。每次构建使用新目录，失败立即退出，避免安装残留旧包。同名 alpha 包也强制重装本次准确 wheel；隔离导入后显示版本与模块位置，再运行合成示例。构建阶段需要取得配置中固定的构建依赖，产品安装只使用生成的本地 wheel。
 
 ```bash
-python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install --no-deps dist/infra_model_runtime-0.1.0a1-py3-none-any.whl
-python examples/serial_consumer.py
+(
+  set -eu
+  runtime_wheel_dir=$(mktemp -d)
+  python -m pip wheel --no-deps --wheel-dir "$runtime_wheel_dir" .
+  python -m pip install --no-index --no-deps --force-reinstall \
+    "$runtime_wheel_dir/infra_model_runtime-0.1.0a2-py3-none-any.whl"
+  python -I -c 'import importlib.metadata, infra_model_runtime; assert importlib.metadata.version("infra-model-runtime") == "0.1.0a2"; print(importlib.metadata.version("infra-model-runtime")); print(infra_model_runtime.__file__)'
+  python -I examples/serial_consumer.py
+)
 ```
 
 示例只使用合成本机回环服务，依次切换两协议，并核对重开后的原回执、结果及实际发送次数；不消耗商业模型额度。尚未上传 PyPI 或创建软件 Release；仓库许可证仍未选定，不把 public 可见性当作开源许可。
 
+
+2026-12-05 [当前源码构建指引复核](docs/evidence/2026-12-05-readme-quickstart-review/README.md)：修正当前构建与旧 wheel 名称混用；当前包隔离验证、合成调用及既有安装的范围分别记录。
