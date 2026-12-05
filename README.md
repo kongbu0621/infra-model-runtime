@@ -204,6 +204,7 @@ flowchart TB
 | 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
 | --- | --- | --- |
 | **infra-model-runtime** | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 本仓拥有逐调用事实与用量；调用完成不等于内容正确或业务采用 |
+| 业务应用或 Agent | 选材许可、任务策略与持久接续、质量验收和最终采用 | 可委托 Wiki 核心执行有限配方，经宿主端口进入本仓；业务任务状态不转给生成库 |
 | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 宿主可通过内容端口保存准确输入和输出；内容归档与 Runtime 调用账分别核对 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划经宿主模型端口消费 Runtime；Wiki 核心组织材料和有界生成步骤，调用器及账本不重复建设，接入待实现 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划为宿主提供指定版本的语义上下文；确定性语义查询无需强制调用模型，接入待实现 |
