@@ -232,13 +232,23 @@ flowchart TB
 
 推进顺序为：确定公共接口、配置与事务合同，抽取并独立安装串行核心及协议适配，由首个应用验证接入，再扩展按需路由、多模型并发与恢复，最后完成所声明范围的真实服务验收。各阶段的退出条件见[实施计划](docs/IMPLEMENTATION_PLAN.md)，保留准确版本、运行环境及未覆盖项。
 
-当前可从审阅源码构建 wheel，在本项目已有独立虚拟环境中安装；不要将候选包直接装进现有业务环境。构建工具和准确验收版本见 [R2 验证](docs/R2_VALIDATION.md)。
+当前审阅源码的包版本为 **`0.1.0a2`**，继续提供 R2 串行接口，并包含 R3 接缝；构建依赖以 [pyproject.toml](pyproject.toml) 为准。[R2 验证](docs/R2_VALIDATION.md)中的 `0.1.0a1` 是历史安装记录，不能用来选择当前构建产物。
+
+先核对当前 checkout 的来源提交，在仓库根目录使用本项目已有独立虚拟环境的 `python`。下列命令构建并替换该环境中的评估安装；业务环境的依赖升级另行处理。每次构建使用新目录，失败立即退出，避免安装残留旧包。同名 alpha 包也强制重装本次准确 wheel；隔离导入后显示版本与模块位置，再运行合成示例。构建阶段需要取得配置中固定的构建依赖，产品安装只使用生成的本地 wheel。
 
 ```bash
-python -m pip wheel --no-deps --wheel-dir dist .
-python -m pip install --no-deps dist/infra_model_runtime-0.1.0a1-py3-none-any.whl
-python examples/serial_consumer.py
+(
+  set -eu
+  runtime_wheel_dir=$(mktemp -d)
+  python -m pip wheel --no-deps --wheel-dir "$runtime_wheel_dir" .
+  python -m pip install --no-index --no-deps --force-reinstall \
+    "$runtime_wheel_dir/infra_model_runtime-0.1.0a2-py3-none-any.whl"
+  python -I -c 'import importlib.metadata, infra_model_runtime; assert importlib.metadata.version("infra-model-runtime") == "0.1.0a2"; print(importlib.metadata.version("infra-model-runtime")); print(infra_model_runtime.__file__)'
+  python -I examples/serial_consumer.py
+)
 ```
 
 示例只使用合成本机回环服务，依次切换两协议，并核对重开后的原回执、结果及实际发送次数；不消耗商业模型额度。尚未上传 PyPI 或创建软件 Release；仓库许可证仍未选定，不把 public 可见性当作开源许可。
 
+
+2026-12-05 [当前源码构建指引复核](docs/evidence/2026-12-05-readme-quickstart-review/README.md)：修正当前构建与旧 wheel 名称混用；当前包隔离验证、合成调用及既有安装的范围分别记录。
