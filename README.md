@@ -18,6 +18,36 @@
 
 新增[调用故障隔离与恢复策略候选](docs/CALL_RECOVERY_POLICY.md)，细化已有 UNKNOWN、执行槽与预算分离的原则，明确本地读回、文本再生成及外部动作的不同责任。当前仍为设计；新的关联调用不能绕过原未知占用或共享限额。
 
+<!-- knowledge-collaboration:start -->
+## 知识库相关仓库协作关系
+
+本知识库由 **7 个 Public 组件仓库 + 2 个 Private 应用／内容仓库**协作。下图与职责表列出这 9 个仓库；私有仓库链接需要相应访问权限，公共组件可由其他宿主独立复用。
+
+实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署；两个新组件仍待实现。
+
+[![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.svg)](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png)
+
+[高清原图（点击放大）](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png) · [详细协作说明](https://github.com/kongbu0621/llm-wiki-core/blob/fc5366031b6d77e9a3fd0507685502c889b75312/docs/ARCHITECTURE_MAPS.md#repositories) · [Mermaid 图源](https://github.com/kongbu0621/llm-wiki-core/blob/fc5366031b6d77e9a3fd0507685502c889b75312/docs/diagrams/knowledge-repositories.mmd)
+
+打开高清原图后，可点击图片切换适合窗口与原始尺寸，再滚动查看细节；也可保存到本地图片查看器缩放。
+
+### 各仓库的职责和作用
+
+| 类型 | 仓库 | 职责与边界 |
+| --- | --- | --- |
+| Private | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench) | 业务宿主：材料、阅读、搜索、编辑、权限、任务策略、质量验收、采用与发布；提供模型、内容、语义查询及存储适配 |
+| Private | [engineering-experience](https://github.com/kongbu0621/engineering-experience) | 保存经验正文、成功与失败案例、适用条件、证据和 Git 修订；经验收录不自动完成 K 准入 |
+| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 待实现：组织获准证据、生成草稿候选、组装与检查引用、提出绑定基础修订的更新提案；候选由宿主保存和采用 |
+| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 待实现：定义版本、概念关系、证据关联、血缘及影响查询；具体含义与采用规则由业务层定义 |
+| Public | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 正式运行知识的审查、生效、采用、反馈、修订与退役；按需接入，不是普通阅读的前置 |
+| Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
+| Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
+| Public | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime) | 模型服务配置、调用身份、协议、用量、预算、取消及恢复；不接管业务质量和发布决定 |
+| Public | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 准确内容、稳定身份、不可变版本、来源与读写回执；不决定知识是否生效 |
+
+经验库保存经验正文，Wiki 核心生成整理候选，K 管理正式运行知识生命周期，三者各有职责。具体业务语义由业务层定义，语义组件提供通用机制；P 与 Local Hand 按需使用，普通阅读与编辑不必经过它们。9 个仓库不意味着 9 个数据库：各组件通过明确接口操作所属记录，并引用准确内容版本。
+<!-- knowledge-collaboration:end -->
+
 ## 它解决什么问题
 
 | 使用者的问题 | 本组件的职责 |
@@ -211,7 +241,6 @@ flowchart TB
 | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 可由应用组织模型辅助候选；正式知识审查与生命周期归 K，不由模型响应自动触发 |
 | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 可按需接入模型执行；生产任务协调和验收归 P，逐调用身份/用量归 Runtime，具体适配另验 |
 | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行获准机器任务，返回原任务状态、结果与封存证据 | 负责受限机器执行；模型调用可独立发生，也可位于获准任务内部，不混同两类任务身份 |
-| [local-llm-cross-platform-benchmark](https://github.com/kongbu0621/local-llm-cross-platform-benchmark) | 保存限定条件下的模型实测、质量与性能记录及可复现依据 | 提供限定环境与任务下的模型评测参考；不能自动批准目标服务、参数能力或业务质量，专用接入未实现 |
 
 组件通过公共接口组合，各自保存其负责的状态和事实。Runtime 的调用完成、Ledger 的材料保存以及应用的业务验收，是需要分别核对的结果。
 
