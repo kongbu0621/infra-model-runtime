@@ -25,9 +25,9 @@
 
 实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署；两个新组件仍待实现。
 
-[![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.svg)](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png?raw=true)
+[![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.svg)](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png)
 
-[高清原图（点击放大）](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png?raw=true) · [详细协作说明](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/ARCHITECTURE_MAPS.md#repositories) · [Mermaid 图源](https://github.com/kongbu0621/llm-wiki-core/blob/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.mmd)
+[高清原图（点击放大）](https://raw.githubusercontent.com/kongbu0621/llm-wiki-core/3a5fb3c35dffb09598d8182ee730a32daf24c349/docs/diagrams/knowledge-repositories.png) · [详细协作说明](https://github.com/kongbu0621/llm-wiki-core/blob/fc5366031b6d77e9a3fd0507685502c889b75312/docs/ARCHITECTURE_MAPS.md#repositories) · [Mermaid 图源](https://github.com/kongbu0621/llm-wiki-core/blob/fc5366031b6d77e9a3fd0507685502c889b75312/docs/diagrams/knowledge-repositories.mmd)
 
 打开高清原图后，可点击图片切换适合窗口与原始尺寸，再滚动查看细节；也可保存到本地图片查看器缩放。
 
