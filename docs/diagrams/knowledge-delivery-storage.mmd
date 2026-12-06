@@ -1,0 +1,86 @@
+---
+config:
+  theme: base
+  look: classic
+  htmlLabels: false
+  deterministicIds: true
+  deterministicIDSeed: knowledge-technical-roadmap
+  fontFamily: '"Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif'
+  themeVariables:
+    background: '#181a1b'
+    primaryColor: '#162b40'
+    primaryTextColor: '#98c8ff'
+    primaryBorderColor: '#344658'
+    secondaryColor: '#162b40'
+    secondaryTextColor: '#98c8ff'
+    secondaryBorderColor: '#344658'
+    tertiaryColor: '#181a1b'
+    tertiaryTextColor: '#b6bcc5'
+    tertiaryBorderColor: '#2b3037'
+    lineColor: '#777e87'
+    textColor: '#98c8ff'
+    mainBkg: '#162b40'
+    nodeBorder: '#344658'
+    clusterBkg: '#181a1b'
+    clusterBorder: '#2b3037'
+    titleColor: '#b6bcc5'
+    edgeLabelBackground: '#181a1b'
+    fontSize: 16px
+  flowchart:
+    htmlLabels: false
+    useMaxWidth: false
+    wrappingWidth: 340
+    nodeSpacing: 28
+    rankSpacing: 45
+    padding: 18
+    diagramPadding: 24
+    curve: basis
+  themeCSS: |
+    .node rect { rx: 14px; ry: 14px; }
+    .cluster rect { fill: #181a1b; stroke: #2b3037; stroke-width: 1px; }
+    .cluster-label text { fill: #b6bcc5; }
+    .edgeLabel rect { fill: #181a1b; stroke: #8bbbea; stroke-width: 0.7px; rx: 10px; ry: 10px; }
+    .edgeLabel text { fill: #98c8ff; font-size: 13px; }
+    .flowchart-link { stroke-width: 1px; }
+---
+flowchart TB
+    NOW("已有源码基础 · 工作台 + Runtime + Ledger<br/>材料、修订、阅读、文字搜索、模型调用机制<br/>经验库提供材料；源码具备不等于全部已部署")
+    subgraph FIRST["优先交付：材料变成可读、可编辑、有依据的研究稿 · 新流程待实现"]
+        PREP("① 工作台 + 语义组件<br/>核对权限，冻结材料版本、任务策略、基础修订<br/>语义组件表达少量业务定义与证据合同<br/>任务及语义记录 → D1；材料准确内容 → D2")
+        GEN("② Wiki 核心 + Runtime<br/>Wiki 组织证据，经宿主模型端口调用 Runtime<br/>生成主张与证据标识，程序组装正文和引用<br/>调用与预算 → D1；实际输入输出 → D2")
+        SAVE("③ 工作台 + Ledger<br/>检查来源与质量，保存新研究稿或旧稿更新提案<br/>读回准确版本，再阅读、编辑、审阅与发布<br/>业务状态 → D1；正文版本 → D2<br/>Wiki 无独立数据库；候选交宿主保存")
+        PREP -->|冻结输入| GEN -->|候选及依据| SAVE
+    end
+    NOW --> PREP
+        SEARCH("页面组织与检索 · 待扩展<br/>工作台：页面、权限、检索与索引适配<br/>语义组件：关系与查询；Wiki：有据综合<br/>页面状态 D1 / 正文 D2 / 可重建索引 D7<br/>按需评估 RAPTOR、GraphRAG")
+        MAINT("持续维护 · 待扩展<br/>语义组件：来源变化、血缘与影响查询<br/>工作台：维护任务、冲突处理、采用与抽检<br/>Wiki：绑定基础修订的更新提案<br/>任务及关系 D1 / 新旧正文版本 D2<br/>按需评估 Graphiti、OWL 2")
+        USE("正式知识与机器生产 · 按需接入<br/>K：审查、生效、采用、反馈 → D4<br/>P：生产任务、尝试与验收 → D5<br/>Local Hand：获准执行与证据 → D6<br/>内容引用 D2；普通阅读不要求这条支路")
+    SAVE --> SEARCH
+    SAVE --> MAINT
+    SAVE -. 按业务需求 .-> USE
+    RULE("每条新增流程一起验收<br/>权限、准确版本、引用与实际质量；原请求接续、预算与人工成本<br/>新记录的迁移和恢复；跨库进度可查，部分成功不冒充完成<br/>Ontology 从业务所需定义开始；Harness 复用宿主和 Runtime，机器任务才按需用 P / Local Hand")
+    SEARCH ~~~ RULE
+    MAINT ~~~ RULE
+    USE ~~~ RULE
+    subgraph DATA["数据库与文件存储层 · D 编号对应上方流程；表示数据归属，不表示部署数量"]
+        subgraph SHARED["工作台知识流程：复用现有存储"]
+            D1[("D1 · 宿主协调 SQLite<br/>knowledge-intake-workbench：业务、修订、任务<br/>infra-model-runtime：调用、用量、预算<br/>knowledge-semantics：定义、关系、血缘（计划）<br/>llm-wiki-core：候选由工作台保存，不另建库<br/>同库仍通过接口操作各自记录")]
+            D2[("D2 · Ledger SQLite<br/>infra-artifact-ledger<br/>稳定身份、不可变版本、来源与操作回执<br/>当前内容字节存在 BLOB<br/>其他组件保存准确引用，不另建可编辑正文库")]
+            D3[("D3 · Git + Markdown / 文件<br/>engineering-experience · 私有经验库<br/>经验正文、案例、条件与证据<br/>按准确 Git 版本或 Ledger 版本接入<br/>文件库，不要求运行数据库")]
+        end
+        subgraph OPTIONAL["按需使用的组件：已有各自存储；新知识流程接入仍需验证"]
+            D4[("D4 · knowledge.sqlite<br/>domain-operational-knowledge-core · K<br/>正式知识版本、审查、生效、采用与反馈<br/>内容经 Ledger 引用")]
+            D5[("D5 · runs.sqlite<br/>control-production-plane · P<br/>生产运行、尝试、验收与接续<br/>成果经 Ledger 归档")]
+            D6[("D6 · jobs.sqlite + 工作与证据文件<br/>infra-local-hand<br/>获准机器任务、状态、结果与封存证据<br/>Ledger 归档为可选能力")]
+        end
+        D7[("D7 · 检索派生数据 · 按需设计<br/>工作台组织索引；语义组件提供关系与血缘<br/>全文 / 向量 / 图投影：保留来源及索引版本，可重建<br/>不要求现在新增向量库或图数据库")]
+        D1 ~~~ D4
+        D2 ~~~ D5
+        D3 ~~~ D6
+        D4 ~~~ D7
+        D5 ~~~ D7
+        D6 ~~~ D7
+    end
+    RULE ~~~ D1
+    RULE ~~~ D2
+    RULE ~~~ D3

@@ -1,0 +1,83 @@
+---
+config:
+  theme: base
+  look: classic
+  htmlLabels: false
+  deterministicIds: true
+  deterministicIDSeed: knowledge-repositories
+  fontFamily: '"Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif'
+  themeVariables:
+    background: '#181a1b'
+    primaryColor: '#162b40'
+    primaryTextColor: '#98c8ff'
+    primaryBorderColor: '#344658'
+    secondaryColor: '#162b40'
+    secondaryTextColor: '#98c8ff'
+    secondaryBorderColor: '#344658'
+    tertiaryColor: '#181a1b'
+    tertiaryTextColor: '#b6bcc5'
+    tertiaryBorderColor: '#2b3037'
+    lineColor: '#777e87'
+    textColor: '#98c8ff'
+    mainBkg: '#162b40'
+    nodeBorder: '#344658'
+    clusterBkg: '#181a1b'
+    clusterBorder: '#2b3037'
+    titleColor: '#b6bcc5'
+    edgeLabelBackground: '#181a1b'
+    fontSize: 16px
+  flowchart:
+    htmlLabels: false
+    useMaxWidth: false
+    wrappingWidth: 290
+    nodeSpacing: 28
+    rankSpacing: 42
+    padding: 18
+    diagramPadding: 24
+    curve: basis
+  themeCSS: |
+    .node rect { rx: 14px; ry: 14px; }
+    .cluster rect { fill: #181a1b; stroke: #2b3037; stroke-width: 1px; }
+    .cluster-label text { fill: #b6bcc5; }
+    .edgeLabel rect { fill: #181a1b; stroke: #8bbbea; stroke-width: 0.7px; rx: 10px; ry: 10px; }
+    .edgeLabel text { fill: #98c8ff; font-size: 13px; }
+    .flowchart-link { stroke-width: 1px; }
+---
+flowchart TB
+    subgraph APP["应用与经验内容 · 2 个 Private 仓库"]
+        WB("knowledge-intake-workbench<br/>知识工作台<br/>材料、阅读、搜索、编辑、权限<br/>任务策略、质量验收、采用与发布")
+        EX("engineering-experience<br/>经验库<br/>经验正文、成功与失败案例<br/>适用条件、证据与 Git 修订")
+    end
+    subgraph KNOW["知识整理、语义与正式知识 · 3 个 Public 组件"]
+        W("llm-wiki-core · 待实现<br/>组织证据、生成草稿候选<br/>组装并检查引用、提出更新提案")
+        S("knowledge-semantics · 待实现<br/>语义定义版本、概念关系<br/>证据关联、血缘与影响查询")
+        K("domain-operational-knowledge-core · K<br/>正式运行知识生命周期<br/>审查、生效、采用、反馈、修订与退役")
+    end
+    subgraph EXEC["生产协调与机器执行 · 2 个 Public 组件 · 按需使用"]
+        P("control-production-plane · P<br/>生产目标、任务尝试<br/>执行协调、验收与故障接续")
+        H("infra-local-hand<br/>获准机器任务执行<br/>返回状态、结果和封存证据")
+    end
+    subgraph BASE["模型与内容基础 · 2 个 Public 组件"]
+        R("infra-model-runtime<br/>模型配置与调用身份<br/>协议、用量、预算、取消与恢复")
+        L("infra-artifact-ledger<br/>准确内容与稳定身份<br/>不可变版本、来源与读写回执")
+    end
+    WB -->|"已有发布机制：形成经验提案、核对接纳"| EX
+    WB -.->|"计划：提交获准材料与策略，取回候选和检查结果"| W
+    WB -.->|"计划：维护业务定义，查询关系与变更影响"| S
+    W -.->|"计划中的代码依赖：仅使用轻量语义合同"| S
+    WB -->|"模型调用与原请求接续"| R
+    WB -->|"保存、读取材料及稿件的准确内容"| L
+    WB -.->|"按需接入：正式知识候选、采用与反馈"| K
+    WB -.->|"按需接入：生产目标与验收要求"| P
+    WB -.->|"也可按需直接委托机器任务"| H
+    P -->|"已有适配：采用准确知识版本、记录反馈"| K
+    P -->|"已有适配：委托执行、取回结果"| H
+    K -->|"材料读写与版本引用"| L
+    P -->|"生产成果归档"| L
+    H -->|"已有可选机制：执行成果归档"| L
+    classDef privateRepo fill:#162b40,stroke:#80b6ed,color:#98c8ff,stroke-width:2px;
+    classDef publicRepo fill:#162b40,stroke:#344658,color:#98c8ff;
+    classDef planned fill:#162b40,stroke:#7096ba,color:#98c8ff,stroke-dasharray:5 4;
+    class WB,EX privateRepo;
+    class K,P,H,R,L publicRepo;
+    class W,S planned;

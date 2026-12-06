@@ -1,0 +1,117 @@
+---
+config:
+  theme: base
+  look: classic
+  htmlLabels: false
+  deterministicIds: true
+  deterministicIDSeed: knowledge-component-architecture
+  fontFamily: '"Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif'
+  themeVariables:
+    background: '#181a1b'
+    primaryColor: '#162b40'
+    primaryTextColor: '#98c8ff'
+    primaryBorderColor: '#344658'
+    secondaryColor: '#162b40'
+    secondaryTextColor: '#98c8ff'
+    secondaryBorderColor: '#344658'
+    tertiaryColor: '#181a1b'
+    tertiaryTextColor: '#b6bcc5'
+    tertiaryBorderColor: '#2b3037'
+    lineColor: '#777e87'
+    textColor: '#98c8ff'
+    mainBkg: '#162b40'
+    nodeBorder: '#344658'
+    clusterBkg: '#181a1b'
+    clusterBorder: '#2b3037'
+    titleColor: '#b6bcc5'
+    edgeLabelBackground: '#181a1b'
+    fontSize: 16px
+  flowchart:
+    htmlLabels: false
+    useMaxWidth: false
+    wrappingWidth: 290
+    nodeSpacing: 28
+    rankSpacing: 42
+    padding: 18
+    diagramPadding: 24
+    curve: basis
+  themeCSS: |
+    .node rect { rx: 14px; ry: 14px; }
+    .cluster rect { fill: #181a1b; stroke: #2b3037; stroke-width: 1px; }
+    .cluster-label text { fill: #b6bcc5; }
+    .edgeLabel rect { fill: #181a1b; stroke: #8bbbea; stroke-width: 0.7px; rx: 10px; ry: 10px; }
+    .edgeLabel text { fill: #98c8ff; font-size: 13px; }
+    .flowchart-link { stroke-width: 1px; }
+---
+flowchart TB
+    U["人 / 获准的 AI 使用者"]
+    subgraph SUPPORT["横向支撑层：设计依据与工程方法"]
+        T["宿主理论与设计资料<br/>讨论来源与架构推导"]
+        SOP["宿主工程规范<br/>流程、测试、Review 与证据规则"]
+    end
+    subgraph APP["业务应用层：具体含义、权限与采用决定"]
+        WB["knowledge-intake-workbench · Private<br/>材料、阅读、搜索、编辑、任务与发布"]
+        FB["具体业务应用 · 接入待实现<br/>领域研究、业务制作与成果验收"]
+    end
+    subgraph KNOW["知识与内容层"]
+        W["llm-wiki-core · 待实现<br/>生成候选与更新提案，交宿主保存"]
+        S["knowledge-semantics · 待实现<br/>定义版本、关系、证据与血缘机制"]
+        K["domain-operational-knowledge-core · K<br/>正式知识审查、有效版本、采用与反馈"]
+        EX["engineering-experience · Private<br/>经验正文、案例、适用条件与修订"]
+    end
+    subgraph EXEC["生产控制与执行层：按业务需要使用"]
+        P["control-production-plane · P<br/>目标、任务尝试、执行协调与验证"]
+        H["infra-local-hand<br/>获准机器执行、原任务状态与证据"]
+    end
+    subgraph INFRA["公共基础层：模型调用与内容保存机制"]
+        R["infra-model-runtime<br/>模型配置、调用身份、预算与恢复"]
+        L["infra-artifact-ledger<br/>准确内容、稳定身份与不可变版本"]
+    end
+    subgraph DATA["数据持久化与存储层：逻辑归属，不代表新增仓库或统一一个库"]
+        DB[("工作台协调 SQLite<br/>业务、任务和 Runtime 调用记录")]
+        CONTENT[("Ledger 内容存储<br/>当前 SQLite：版本元数据与准确内容 BLOB")]
+        KS[("K 自有状态存储<br/>知识版本、审查、采用与反馈")]
+        PS[("P 自有状态存储<br/>生产运行、尝试与验收记录")]
+        HS[("Local Hand 自有状态与文件<br/>执行账本、工作副本、封存证据")]
+        DOC[("各文档库分别保存<br/>Markdown、Git 历史与证据文件")]
+        INDEX[("可选派生索引 · 待建设<br/>全文 / 向量 / 图投影，可重建")]
+        MEDIA[("业务应用存储 · 待设计实现<br/>业务状态、输入素材与成果文件")]
+    end
+    subgraph MODEL["外部模型服务：计算资源，不属于数据库层"]
+        LOCAL["本地模型"]
+        CLOUD["商业模型"]
+    end
+    U --> WB
+    U -.->|"目标产品"| FB
+    T -.->|"设计依据"| WB
+    SOP -.->|"工程方法"| WB
+    FB -.->|"计划：研究输入与反馈"| WB
+    WB -.->|"计划：输入与候选交付"| W
+    WB -.->|"计划：语义查询"| S
+    W -.->|"计划：仅依赖轻量合同"| S
+    W -.->|"计划：经宿主模型端口"| R
+    WB -->|"已有：按配置提案与发布"| EX
+    WB -.->|"正式知识需求"| K
+    WB -.->|"生产任务需求"| P
+    P -->|"已有执行适配"| H
+    P -->|"已有可选采用与反馈"| K
+    P -->|"已有成果归档"| L
+    K -->|"已有材料读写"| L
+    H -->|"已有可选归档"| L
+    WB -->|"已有模型调用"| R
+    WB -->|"已有准确内容保存"| L
+    WB -->|"所属业务记录"| DB
+    R -->|"既有同库事务协作"| DB
+    S -.->|"计划：宿主存储适配"| DB
+    S -.->|"可选：查询适配"| INDEX
+    L -->|"准确内容与版本"| CONTENT
+    K -->|"知识状态"| KS
+    P -->|"生产状态"| PS
+    H -->|"执行状态与证据"| HS
+    T -->|"本仓文档与历史"| DOC
+    SOP -->|"本仓规程与历史"| DOC
+    EX -->|"本仓经验正文与历史"| DOC
+    FB -.->|"未来业务持久化"| MEDIA
+    R --> LOCAL
+    R --> CLOUD
+

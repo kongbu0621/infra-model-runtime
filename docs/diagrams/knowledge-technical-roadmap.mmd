@@ -1,0 +1,138 @@
+---
+config:
+  theme: base
+  look: classic
+  htmlLabels: false
+  deterministicIds: true
+  deterministicIDSeed: knowledge-technical-roadmap
+  fontFamily: '"Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif'
+  themeVariables:
+    background: '#181a1b'
+    primaryColor: '#162b40'
+    primaryTextColor: '#98c8ff'
+    primaryBorderColor: '#344658'
+    secondaryColor: '#162b40'
+    secondaryTextColor: '#98c8ff'
+    secondaryBorderColor: '#344658'
+    tertiaryColor: '#181a1b'
+    tertiaryTextColor: '#b6bcc5'
+    tertiaryBorderColor: '#2b3037'
+    lineColor: '#777e87'
+    textColor: '#98c8ff'
+    mainBkg: '#162b40'
+    nodeBorder: '#344658'
+    clusterBkg: '#181a1b'
+    clusterBorder: '#2b3037'
+    titleColor: '#b6bcc5'
+    edgeLabelBackground: '#181a1b'
+    fontSize: 16px
+  flowchart:
+    htmlLabels: false
+    useMaxWidth: false
+    wrappingWidth: 255
+    nodeSpacing: 28
+    rankSpacing: 55
+    padding: 18
+    diagramPadding: 24
+    curve: basis
+  themeCSS: |
+    .node rect { rx: 14px; ry: 14px; }
+    .cluster rect { fill: #181a1b; stroke: #2b3037; stroke-width: 1px; }
+    .cluster-label text { fill: #b6bcc5; }
+    .edgeLabel rect { fill: #181a1b; stroke: #8bbbea; stroke-width: 0.7px; rx: 10px; ry: 10px; }
+    .edgeLabel text { fill: #98c8ff; font-size: 13px; }
+    .flowchart-link { stroke-width: 1px; }
+---
+flowchart TB
+    GUIDE("技术应用关系图 · 六项技术对应九个仓库<br/>实线：实现、应用或消费职责；虚线：支撑、材料或按需关系<br/>均为本项目设计映射，不表示已经集成，也不是安装依赖<br/>同名仓库重复展示同一组件；D1～D7 为存储编号")
+    classDef technology fill:#203e5a,stroke:#8bbbea,stroke-width:2px,color:#b8daff,font-size:19px;
+    subgraph ROUTE_O["1 · Ontology · 领域建模：技术 → 仓库 → 具体用途"]
+        direction TB
+        T_O("Ontology · 领域建模<br/>先明确：有哪些概念、关系与适用条件？<br/>首片从最小业务定义开始"):::technology
+        O_WB("knowledge-intake-workbench<br/>业务宿主 · Private<br/>D1：业务定义与采用规则")
+        T_O -->|"定义：术语含义与适用条件"| O_WB
+        O_S("knowledge-semantics<br/>待实现 · Public<br/>D1：经宿主保存定义版本与关系")
+        T_O -->|"表达：概念、类型与版本合同"| O_S
+        O_W("llm-wiki-core<br/>待实现 · Public<br/>D1 / D2：候选经工作台保存")
+        T_O -->|"消费：按指定定义整理和生成"| O_W
+        O_K("domain-operational-<br/>knowledge-core<br/>K · Public<br/>D4：knowledge.sqlite")
+        T_O -. "按需：正式知识的条件与准入口径" .-> O_K
+    end
+    subgraph ROUTE_G["2 · Graphiti · 时态关系：技术 → 仓库 → 具体用途"]
+        direction TB
+        T_G("Graphiti · 时态关系<br/>要回答：当时是什么，现在发生了什么变化？<br/>候选引擎；接入与后端待评估"):::technology
+        G_S("knowledge-semantics<br/>待实现 · Public<br/>定义 / 血缘 D1；时态后端待选")
+        T_G -->|"主责：适配时态关系与历史查询"| G_S
+        G_WB("knowledge-intake-workbench<br/>业务宿主 · Private<br/>D1：查询与维护任务")
+        T_G -->|"应用：时间查询、安排变更维护"| G_WB
+        G_W("llm-wiki-core<br/>待实现 · Public<br/>D1 / D2：更新提案经宿主保存")
+        T_G -->|"消费：根据影响结果生成更新提案"| G_W
+        G_R("infra-model-runtime<br/>模型调用 · Public<br/>D1：调用状态与预算")
+        T_G -. "支撑：抽取模型调用；协议适配待验" .-> G_R
+        G_L("infra-artifact-ledger<br/>准确内容 · Public<br/>D2：SQLite 元数据 + BLOB")
+        T_G -. "支撑：准确来源版本与证据" .-> G_L
+    end
+    subgraph ROUTE_RA["3 · RAPTOR · 层次摘要检索：技术 → 仓库 → 具体用途"]
+        direction TB
+        T_RA("RAPTOR · 层次摘要检索<br/>要解决：长资料很多，只查零散片段不够用<br/>递归聚类与摘要，跨层召回；待评估"):::technology
+        RA_WB("knowledge-intake-workbench<br/>业务宿主 · Private<br/>D1：任务；D7：分层索引")
+        T_RA -->|"主责：索引适配、聚类建树与召回"| RA_WB
+        RA_W("llm-wiki-core<br/>待实现 · Public<br/>D2：摘要内容经宿主保存")
+        T_RA -->|"主责：逐层摘要与有依据的综合"| RA_W
+        RA_S("knowledge-semantics<br/>待实现 · Public<br/>D1：摘要节点到原文的血缘")
+        T_RA -->|"关联：摘要逐层追溯到准确来源"| RA_S
+        RA_R("infra-model-runtime<br/>模型调用 · Public<br/>D1：调用状态与预算")
+        T_RA -. "支撑：摘要调用；向量适配待验" .-> RA_R
+        RA_L("infra-artifact-ledger<br/>准确内容 · Public<br/>D2：原文与摘要内容版本")
+        T_RA -. "支撑：保存原文、摘要及来源引用" .-> RA_L
+        RA_E("engineering-experience<br/>经验库 · Private<br/>D3：Git + Markdown / 文件")
+        T_RA -. "材料：经验长文与案例集合" .-> RA_E
+    end
+    subgraph ROUTE_GR["4 · GraphRAG · 图增强检索：技术 → 仓库 → 具体用途"]
+        direction TB
+        T_GR("GraphRAG · 图增强检索<br/>要回答：跨材料、实体或主题的关联问题<br/>图与社区信息辅助检索和综合；待评估"):::technology
+        GR_WB("knowledge-intake-workbench<br/>业务宿主 · Private<br/>D1：任务；D7：图检索投影")
+        T_GR -->|"主责：授权查询、建索引与检索路由"| GR_WB
+        GR_S("knowledge-semantics<br/>待实现 · Public<br/>D1：类型化关系与来源")
+        T_GR -->|"主责：实体关系、来源与查询适配"| GR_S
+        GR_W("llm-wiki-core<br/>待实现 · Public<br/>D2：综合候选经宿主保存")
+        T_GR -->|"主责：综合获准证据、保留引用"| GR_W
+        GR_R("infra-model-runtime<br/>模型调用 · Public<br/>D1：调用状态与预算")
+        T_GR -. "支撑：抽取和摘要调用；新协议待验" .-> GR_R
+        GR_L("infra-artifact-ledger<br/>准确内容 · Public<br/>D2：原文与派生内容版本")
+        T_GR -. "支撑：固定材料、社区摘要及证据" .-> GR_L
+        GR_E("engineering-experience<br/>经验库 · Private<br/>D3：Git + Markdown / 文件")
+        T_GR -. "材料：跨案例的实体与关联证据" .-> GR_E
+    end
+    subgraph ROUTE_OWL["5 · OWL 2 · 形式语义与推理：技术 → 仓库 → 具体用途"]
+        direction TB
+        T_OWL("OWL 2 · 形式语义与推理<br/>要检查：明确声明的公理能推出什么，有无冲突？<br/>受限子域按需采用；不替代事实核验"):::technology
+        OWL_S("knowledge-semantics<br/>待实现 · Public<br/>D1：公理版本与推理依据")
+        T_OWL -->|"主责：形式表达与推理器适配"| OWL_S
+        OWL_WB("knowledge-intake-workbench<br/>业务宿主 · Private<br/>D1：业务公理与处理结果")
+        T_OWL -->|"应用：定义公理、展示检查并处理"| OWL_WB
+        OWL_L("infra-artifact-ledger<br/>准确内容 · Public<br/>D2：证据与导出结果内容")
+        T_OWL -. "支撑：固定规则材料与证据版本" .-> OWL_L
+    end
+    subgraph ROUTE_H["6 · Harness · 执行与评估约束：技术 → 仓库 → 具体用途"]
+        direction TB
+        T_H("Harness · 执行与评估约束<br/>要保证：任务按权限、预算和验收规则完成<br/>复用已有机制；新增流程仍需接入验证"):::technology
+        H_WB("knowledge-intake-workbench<br/>业务宿主 · Private<br/>D1：任务、策略与采用记录")
+        T_H -->|"主责：有界步骤、权限、质量与采用"| H_WB
+        H_R("infra-model-runtime<br/>模型调用 · Public<br/>D1：调用、预算与恢复状态")
+        T_H -. "支撑：调用身份、预算与故障接续" .-> H_R
+        H_K("domain-operational-<br/>knowledge-core<br/>K · Public<br/>D4：knowledge.sqlite")
+        T_H -. "按需：核对正式知识资格、记录使用" .-> H_K
+        H_P("control-production-plane<br/>P · Public<br/>D5：runs.sqlite")
+        T_H -. "按需：生产任务、尝试与验收" .-> H_P
+        H_H("infra-local-hand<br/>获准机器执行 · Public<br/>D6：jobs.sqlite + 工作 / 证据文件")
+        T_H -. "按需：受限执行并返回可核对证据" .-> H_H
+        H_L("infra-artifact-ledger<br/>准确内容 · Public<br/>D2：输入输出与验证证据")
+        T_H -. "支撑：保存准确输入、结果与证据" .-> H_L
+    end
+    GUIDE ~~~ ROUTE_O
+    ROUTE_O ~~~ ROUTE_G
+    ROUTE_G ~~~ ROUTE_RA
+    ROUTE_RA ~~~ ROUTE_GR
+    ROUTE_GR ~~~ ROUTE_OWL
+    ROUTE_OWL ~~~ ROUTE_H
