@@ -1,0 +1,133 @@
+---
+config:
+  theme: base
+  look: classic
+  htmlLabels: false
+  deterministicIds: true
+  deterministicIDSeed: knowledge-database-map
+  fontFamily: '"Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif'
+  themeVariables:
+    background: '#181a1b'
+    primaryColor: '#162b40'
+    primaryTextColor: '#98c8ff'
+    primaryBorderColor: '#344658'
+    secondaryColor: '#162b40'
+    secondaryTextColor: '#98c8ff'
+    secondaryBorderColor: '#344658'
+    tertiaryColor: '#181a1b'
+    tertiaryTextColor: '#b6bcc5'
+    tertiaryBorderColor: '#2b3037'
+    lineColor: '#777e87'
+    textColor: '#98c8ff'
+    mainBkg: '#162b40'
+    nodeBorder: '#344658'
+    clusterBkg: '#181a1b'
+    clusterBorder: '#2b3037'
+    titleColor: '#b6bcc5'
+    edgeLabelBackground: '#181a1b'
+    fontSize: 16px
+  flowchart:
+    htmlLabels: false
+    useMaxWidth: false
+    wrappingWidth: 235
+    nodeSpacing: 28
+    rankSpacing: 55
+    padding: 18
+    diagramPadding: 24
+    curve: basis
+  themeCSS: |
+    .node rect { rx: 14px; ry: 14px; }
+    .cluster rect { fill: #181a1b; stroke: #2b3037; stroke-width: 1px; }
+    .cluster-label text { fill: #b6bcc5; }
+    .edgeLabel rect { opacity: 1; fill: #181a1b; stroke: #8bbbea; stroke-width: 0.7px; rx: 10px; ry: 10px; }
+    .edgeLabel text { fill: #98c8ff; font-size: 13px; }
+    .flowchart-link { stroke-width: 1px; }
+---
+flowchart TB
+    GUIDE("数据库与存储 → 相关仓库 · 七组存储，九个仓库<br/>实线：管理所属记录；虚线：经接口使用、引用或交回宿主<br/>线从存储展开参与者，不是数据流或直接数据库连接<br/>已有 / 计划 / 可选看文字；同名节点不是新增实例")
+    classDef database fill:#203e5a,stroke:#8bbbea,stroke-width:2px,color:#b8daff,font-size:19px;
+    subgraph STORE_D1["D1 · 宿主协调 SQLite：存储 → 管理者与使用方"]
+        direction LR
+        DB_D1[("D1 · 宿主协调 SQLite<br/>业务、调用与计划中的语义记录<br/>共用物理库，分别管理所属记录")]:::database
+        D1_WB("knowledge-intake-workbench<br/>Private · 业务记录管理者")
+        DB_D1 -->|"管理：业务、任务、修订与采用"| D1_WB
+        D1_R("infra-model-runtime<br/>Public · 调用记录管理者")
+        DB_D1 -->|"管理：调用身份、状态、预算与恢复"| D1_R
+        D1_S("knowledge-semantics<br/>Public · 计划经宿主存储适配")
+        DB_D1 -->|"计划管理：定义、关系、血缘记录"| D1_S
+        D1_W("llm-wiki-core<br/>Public · 待实现；无独立数据库")
+        DB_D1 -. "计划交回：候选依据由宿主保存" .-> D1_W
+    end
+    subgraph STORE_D2["D2 · Ledger 内容 SQLite：存储 → 管理者与使用方"]
+        direction LR
+        DB_D2[("D2 · Ledger 内容 SQLite<br/>元数据 + payloads BLOB 准确字节<br/>逻辑内容角色；不强制全系统共用一个实例")]:::database
+        D2_L("infra-artifact-ledger<br/>Public · 内容存储管理者")
+        DB_D2 -->|"管理：内容身份、版本、字节与回执"| D2_L
+        D2_WB("knowledge-intake-workbench<br/>Private · 经 Ledger 接口")
+        DB_D2 -. "接口读写：材料、模型内容与稿件" .-> D2_WB
+        D2_R("infra-model-runtime<br/>Public · 经宿主内容端口")
+        DB_D2 -. "端口读写：准确请求与返回内容" .-> D2_R
+        D2_W("llm-wiki-core<br/>Public · 待实现；宿主保存")
+        DB_D2 -. "计划交回：草稿、摘要与更新提案" .-> D2_W
+        D2_S("knowledge-semantics<br/>Public · 待实现；准确版本引用")
+        DB_D2 -. "计划引用：关系证据及来源版本" .-> D2_S
+        D2_K("domain-operational-<br/>knowledge-core<br/>Public · K；绑定自己的 Ledger")
+        DB_D2 -. "接口读写：知识材料与准确版本" .-> D2_K
+        D2_P("control-production-plane<br/>Public · P；经归档适配")
+        DB_D2 -. "接口读写：成果归档与版本读回" .-> D2_P
+        D2_H("infra-local-hand<br/>Public · 可选归档适配")
+        DB_D2 -. "可选接口：封存结果与证据归档" .-> D2_H
+    end
+    subgraph STORE_D3["D3 · 经验 Git 与文件：存储 → 管理者与使用方"]
+        direction LR
+        DB_D3("D3 · 经验 Git 与文件<br/>Markdown 正文、案例、证据与 Git 修订<br/>文件存储；不要求另建运行数据库"):::database
+        D3_E("engineering-experience<br/>Private · 经验正文管理者")
+        DB_D3 -->|"管理：经验正文、案例与 Git 历史"| D3_E
+        D3_WB("knowledge-intake-workbench<br/>Private · 按配置导入或发布")
+        DB_D3 -. "经流程：固定提交导入；批准后发布" .-> D3_WB
+    end
+    subgraph STORE_D4["D4 · K 知识状态库：存储 → 管理者与使用方"]
+        direction LR
+        DB_D4[("D4 · K 知识状态库<br/>knowledge.sqlite + 身份等辅助文件<br/>正式知识审查、生效、采用、反馈与退役")]:::database
+        D4_K("domain-operational-<br/>knowledge-core<br/>Public · 知识状态管理者")
+        DB_D4 -->|"管理：审查、有效性、使用与退役"| D4_K
+        D4_P("control-production-plane<br/>Public · 已有 K 接口适配")
+        DB_D4 -. "经 K：查询资格、采用与反馈" .-> D4_P
+        D4_WB("knowledge-intake-workbench<br/>Private · 计划按需接入")
+        DB_D4 -. "计划经 K：递交候选、读取资格" .-> D4_WB
+    end
+    subgraph STORE_D5["D5 · P 生产状态库：存储 → 管理者与使用方"]
+        direction LR
+        DB_D5[("D5 · P 生产状态库<br/>runs.sqlite + 身份与执行锁等辅助文件<br/>生产运行、任务尝试、成果引用和验收")]:::database
+        D5_P("control-production-plane<br/>Public · 生产状态管理者")
+        DB_D5 -->|"管理：运行、尝试、验收与接续"| D5_P
+        D5_WB("knowledge-intake-workbench<br/>Private · 计划按需委托")
+        DB_D5 -. "计划经 P：提交目标、查询生产结果" .-> D5_WB
+    end
+    subgraph STORE_D6["D6 · Local Hand 执行存储：存储 → 管理者与使用方"]
+        direction LR
+        DB_D6[("D6 · Local Hand 执行存储<br/>jobs.sqlite + 工作目录与封存证据文件<br/>机器任务、状态、结果和实际执行证据")]:::database
+        D6_H("infra-local-hand<br/>Public · 执行状态管理者")
+        DB_D6 -->|"管理：任务状态、工作文件与封存证据"| D6_H
+        D6_P("control-production-plane<br/>Public · 已有 Local Hand 适配")
+        DB_D6 -. "经 Hand：委托、查询与提取证据" .-> D6_P
+        D6_WB("knowledge-intake-workbench<br/>Private · 计划按需直接委托")
+        DB_D6 -. "计划经 Hand：执行请求与结果查询" .-> D6_WB
+    end
+    subgraph STORE_D7["D7 · 派生检索索引：存储 → 管理者与使用方"]
+        direction LR
+        DB_D7("D7 · 派生检索索引<br/>按需全文、向量、分层树或图投影<br/>可重建；物理后端待需求与选型确定"):::database
+        D7_WB("knowledge-intake-workbench<br/>Private · 计划管理索引适配")
+        DB_D7 -->|"计划管理：构建、查询、版本与重建"| D7_WB
+        D7_S("knowledge-semantics<br/>Public · 待实现；投影与查询适配")
+        DB_D7 -. "计划支撑：关系投影、血缘与查询" .-> D7_S
+        D7_W("llm-wiki-core<br/>Public · 待实现；消费获准结果")
+        DB_D7 -. "计划消费：宿主提供的检索证据" .-> D7_W
+    end
+    GUIDE ~~~ STORE_D1
+    STORE_D1 ~~~ STORE_D2
+    STORE_D2 ~~~ STORE_D3
+    STORE_D3 ~~~ STORE_D4
+    STORE_D4 ~~~ STORE_D5
+    STORE_D5 ~~~ STORE_D6
+    STORE_D6 ~~~ STORE_D7
