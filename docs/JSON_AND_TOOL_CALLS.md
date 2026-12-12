@@ -7,7 +7,7 @@
 | 程序选定输入，模型返回结构化建议 | 支持有限的非流式 JSON 对象。宿主还要校验业务字段和权限 |
 | 模型从一组工具中选择操作，宿主回传对应结果，模型继续回答 | 当前适配器没有这套协议。宿主接入和内容确认也不会增加工具能力 |
 
-[请求构造](../src/infra_model_runtime/protocol.py#L60-L82)在 Responses 中固定 `tools=[]`，在 Chat Completions 中不声明工具。[响应解释](../src/infra_model_runtime/protocol.py#L125-L193)分别判断远端是否终结、输出是否可交付和用量是否已知。含工具名称的普通 JSON 仍是数据，不能据此执行操作。
+[请求构造](../src/infra_model_runtime/protocol.py#L60-L82)在 Responses 中固定 `tools=[]`，在 Chat Completions 中不声明工具。[响应解释](../src/infra_model_runtime/protocol.py#L125-L193)分别判断远端是否终结、输出是否符合协议和用量是否已知。含工具名称的普通 JSON 仍是数据，不能据此执行操作。
 
 ## 离线复核
 
@@ -100,9 +100,9 @@ for case, complete, code, text, expected_usage in cases:
 
 上段代码只调用 `protocol.interpret`。R2 在[应用原请求限额](../src/infra_model_runtime/model.py#L85-L97)后才确定调用结果，另按[用量观察](../src/infra_model_runtime/runtime.py#L465-L475)更新预留。消费方应通过 `ModelRuntime.status`、`read_result` 和 `budget` 分别核对。
 
-下表为独立的 R2 合成复核。用[串行测试夹具](../tests/test_r2_model.py#L16-L54)分别选择两种适配器，每个场景从空库开始，`output_limit=32`，用传输替身返回相应响应。已用与预留按输出 token 计，不能直接折算货币。两种适配器结果一致。
+下表记录 R2 已完成本次本地结算后的观察。未终结的调用仍可能需要继续核对。用[串行测试夹具](../tests/test_r2_model.py#L16-L54)分别选择两种适配器，每个场景从空库开始，`output_limit=32`，用传输替身返回相应响应。已用与预留按输出 token 计，不能直接折算货币。两种适配器结果一致。
 
-| 条件 | R2 状态码 | 当前及历史读取 | 已用 / 仍预留 | 执行槽与隔离 |
+| 条件 | 结算后 R2 状态码 | 当前及历史读取 | 已用 / 仍预留 | 执行槽与隔离 |
 | --- | --- | --- | --- | --- |
 | valid | `OK` | 均可读 | 2 / 0 | 释放，未隔离 |
 | json，未报告用量 | `OK` | 均可读 | 0 / 32 | 释放，未隔离 |
@@ -113,6 +113,19 @@ for case, complete, code, text, expected_usage in cases:
 | over | `USAGE_CONTRACT_VIOLATION` | 均不可读 | 40 / 0 | 释放，隔离新发放 |
 
 这里的不可读均为 `read_result` 返回错误 `UNAVAILABLE`。已用为零且仍有预留时，不能断言实际消耗为零。重新打开同一临时库、重放原提交并再次运行原请求后，读回、预算和状态保持一致，传输替身只收到一次调用。上述结果限于所列 R2 条件，宿主接入还要核对自身权限与业务资格。
+
+### 进程中断后先核对原调用
+
+[`status`](../src/infra_model_runtime/model.py#L391-L399) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
+
+以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L441-L462)，再核对 `call`、读回和预算。
+
+| 中断位置 | 新进程恢复前 | 本地恢复后 |
+| --- | --- | --- |
+| 捕获事务提交前 | 无已保存回包，调用未知，预留 32 | 仍无终结证据，结果不可读，保留执行槽与预留 |
+| 捕获事务提交后或结算事务提交前 | 已有回包，分类 OK，调用仍为 unknown，结果不可读，预留 32 | 调用结算为 ok，结果可读，已用 2，预留 0，释放执行槽 |
+
+复核覆盖结算表中的七种响应、两种适配器和三个中断点。每组在隔离子进程中断，在新进程检查、恢复并重放已发放的原请求，传输替身总共只被调用一次。有保存回包时仍按各自分类处理，不能将 valid 的结论套到用量异常或不完整捕获。无回包时 `recover` 只核对本地记录，不向服务商查询或补发。另见[进程恢复回归](../tests/test_r2_process_recovery.py)。
 
 ## 如果消费者需要原生工具调用
 
