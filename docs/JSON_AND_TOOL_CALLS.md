@@ -11,37 +11,65 @@
 
 ## 离线复核
 
-在源码根目录用本项目解释器执行以下 Python 片段。它只调用内部分类函数，输入为合成的完整 HTTP 200 响应，不使用凭据或网络。该函数用于复核源码行为，应用仍应使用公共接口。
+从仓库根目录用项目解释器执行下段代码。它仅在内存构造响应，先核实所加载的模块来自当前源码，再分别检查终结、分类、输出和用量。示例使用内部函数，应用仍使用公共接口。
 
 ```python
 import json
 import sys
-sys.path.insert(0, "src")
-from infra_model_runtime.protocol import interpret
+from pathlib import Path
 
-def check(adapter, payload, expected):
-    raw = json.dumps(dict(id="test-id", model="test-model", **payload)).encode()
-    result = interpret(adapter, 200, raw, True)
-    assert (result["remote_state"], result["code"]) == ("terminal", expected)
-    assert result["output_text"] == ("{}" if expected == "OK" else None)
-    print(adapter, result["remote_state"], result["code"])
+src = Path("src").resolve(strict=True)
+sys.path.insert(0, str(src))
+from infra_model_runtime import protocol
 
-for tool in (False, True):
-    expected = "OUTPUT_INVALID" if tool else "OK"
-    fn = dict(name="lookup", arguments="{}")
-    item = (dict(type="function_call", call_id="call_1", **fn) if tool else
-            dict(type="message", role="assistant", status="completed",
-                 content=[dict(type="output_text", text="{}")]))
-    check("openai_responses", dict(object="response", status="completed",
-                                   output=[item]), expected)
-    message = dict(role="assistant", content=None if tool else "{}")
-    if tool:
-        message["tool_calls"] = [dict(type="function", id="call_1", function=fn)]
-    choice = dict(index=0, message=message, finish_reason="tool_calls" if tool else "stop")
-    check("openai_chat", dict(object="chat.completion", choices=[choice]), expected)
+if Path(protocol.__file__).resolve() != src / "infra_model_runtime/protocol.py":
+    raise RuntimeError("Expected the source checkout")
+
+def check(adapter, case, body, code, *, complete=True, usage="missing"):
+    raw = json.dumps(dict(id="test-id", model="test-model", **body)).encode()
+    r = protocol.interpret(adapter, 200, raw, complete)
+    want = ("terminal" if complete else "unknown", code,
+            "{}" if code == "OK" else None, usage)
+    got = (r["remote_state"], r["code"], r["output_text"], r["usage"]["status"])
+    if got != want:
+        raise RuntimeError((adapter, case, want, got))
+    print(adapter, case, got)
+
+fn = dict(name="lookup", arguments="{}")
+msg = dict(type="message", role="assistant", status="completed",
+           content=[dict(type="output_text", text="{}")])
+call = dict(type="function_call", call_id="call_1", **fn)
+tool = dict(type="function", id="call_1", function=fn)
+for case in ("json", "tool", "mixed", "partial"):
+    plain = case in ("json", "partial")
+    outputs = [msg] if plain else ([call] if case == "tool" else [msg, call])
+    resp = dict(object="response", status="completed", output=outputs)
+    message = dict(role="assistant", content=None if case == "tool" else "{}")
+    if not plain:
+        message["tool_calls"] = [tool]
+    finish = "tool_calls" if case == "tool" else "stop"
+    chat = dict(object="chat.completion", choices=[
+        dict(index=0, message=message, finish_reason=finish)])
+    if case == "mixed":
+        resp["usage"] = dict(input_tokens=1, output_tokens=2, total_tokens=3)
+        chat["usage"] = dict(prompt_tokens=1, completion_tokens=2, total_tokens=3)
+    expected = dict(json="OK", tool="OUTPUT_INVALID", mixed="OUTPUT_INVALID",
+                    partial="OUTCOME_UNKNOWN")[case]
+    for adapter, data in [("openai_responses", resp), ("openai_chat", chat)]:
+        check(adapter, case, data, expected, complete=case != "partial",
+              usage="known" if case == "mixed" else "missing")
 ```
 
-2026-12-12 在源码 `d2612483272dc77a048835609dbd5ce30b760df4` 上，两组普通对象均为 `terminal / OK`，两组原生调用均为 `terminal / OUTPUT_INVALID`。这里的终结只针对这次模拟响应。样例未提供用量，不能推定零成本，也未验证任何服务、安装包或框架。
+2026-12-12 在源码 `d2612483272dc77a048835609dbd5ce30b760df4` 上复核。表中四行各覆盖两种协议。只模拟 HTTP 200 的分类，不执行工具或调用服务。
+
+| 合成条件 | 远端状态与分类 | 交付与用量 |
+| --- | --- | --- |
+| 完整普通对象 | `terminal / OK` | 输出 `{}`，用量缺失 |
+| 只有原生工具调用 | `terminal / OUTPUT_INVALID` | 无输出，用量缺失 |
+| 合法对象与工具调用同现，Chat 仍标记 `stop` | `terminal / OUTPUT_INVALID` | 不交付其中的对象。保留已知用量 |
+| 同一普通响应的字节可解析，但捕获标记为不完整 | `unknown / OUTCOME_UNKNOWN` | 无输出，不推定终结或零成本 |
+
+只有工具调用的反例也缺少正常答案，单独使用它无法证明实现检查了两者混合的情况。示例用显式异常报告偏差，在 Python 优化模式下也生效。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
 
 ## 如果消费者需要原生工具调用
 
