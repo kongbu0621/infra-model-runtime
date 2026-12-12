@@ -25,51 +25,67 @@ from infra_model_runtime import protocol
 if Path(protocol.__file__).resolve() != src / "infra_model_runtime/protocol.py":
     raise RuntimeError("Expected the source checkout")
 
-def check(adapter, case, body, code, *, complete=True, usage="missing"):
+def check(adapter, case, body, complete, code, text, expected_usage):
     raw = json.dumps(dict(id="test-id", model="test-model", **body)).encode()
     r = protocol.interpret(adapter, 200, raw, complete)
-    want = ("terminal" if complete else "unknown", code,
-            "{}" if code == "OK" else None, usage)
-    got = (r["remote_state"], r["code"], r["output_text"], r["usage"]["status"])
-    if got != want:
+    u = r["usage"]
+    counts = (u["input_tokens"], u["output_tokens"], u["total_tokens"])
+    got = (r["remote_state"], r["code"], r["output_text"], u["status"], *counts)
+    want = ("terminal" if complete else "unknown", code, text, *expected_usage)
+    if got != want or any(n is not None and type(n) is not int for n in counts):
         raise RuntimeError((adapter, case, want, got))
     print(adapter, case, got)
 
+missing = ("missing", None, None, None)
+known = ("known", 1, 2, 3)
+invalid = ("invalid", 1, 2, 4)
+named = '{"tool_calls":[]}'
+# 预期值与输入独立列出。partial 使用与 valid 完全相同的响应字节。
+cases = [
+    ("json", True, "OK", "{}", missing),
+    ("named", True, "OK", named, missing),
+    ("tool", True, "OUTPUT_INVALID", None, missing),
+    ("mixed", True, "OUTPUT_INVALID", None, known),
+    ("valid", True, "OK", "{}", known),
+    ("partial", False, "OUTCOME_UNKNOWN", None, missing),
+    ("bad_total", True, "OK", "{}", invalid),
+]
 fn = dict(name="lookup", arguments="{}")
-msg = dict(type="message", role="assistant", status="completed",
-           content=[dict(type="output_text", text="{}")])
 call = dict(type="function_call", call_id="call_1", **fn)
 tool = dict(type="function", id="call_1", function=fn)
-for case in ("json", "tool", "mixed", "partial"):
-    plain = case in ("json", "partial")
-    outputs = [msg] if plain else ([call] if case == "tool" else [msg, call])
+for case, complete, code, text, expected_usage in cases:
+    content = named if case == "named" else "{}"
+    msg = dict(type="message", role="assistant", status="completed",
+               content=[dict(type="output_text", text=content)])
+    outputs = [call] if case == "tool" else [msg, call] if case == "mixed" else [msg]
     resp = dict(object="response", status="completed", output=outputs)
-    message = dict(role="assistant", content=None if case == "tool" else "{}")
-    if not plain:
+    message = dict(role="assistant", content=None if case == "tool" else content)
+    if case in ("tool", "mixed"):
         message["tool_calls"] = [tool]
     finish = "tool_calls" if case == "tool" else "stop"
     chat = dict(object="chat.completion", choices=[
         dict(index=0, message=message, finish_reason=finish)])
-    if case == "mixed":
-        resp["usage"] = dict(input_tokens=1, output_tokens=2, total_tokens=3)
-        chat["usage"] = dict(prompt_tokens=1, completion_tokens=2, total_tokens=3)
-    expected = dict(json="OK", tool="OUTPUT_INVALID", mixed="OUTPUT_INVALID",
-                    partial="OUTCOME_UNKNOWN")[case]
+    if case in ("valid", "mixed", "partial", "bad_total"):
+        total = 4 if case == "bad_total" else 3
+        resp["usage"] = dict(input_tokens=1, output_tokens=2, total_tokens=total)
+        chat["usage"] = dict(prompt_tokens=1, completion_tokens=2, total_tokens=total)
     for adapter, data in [("openai_responses", resp), ("openai_chat", chat)]:
-        check(adapter, case, data, expected, complete=case != "partial",
-              usage="known" if case == "mixed" else "missing")
+        check(adapter, case, data, complete, code, text, expected_usage)
 ```
 
-2026-12-12 在源码 `d2612483272dc77a048835609dbd5ce30b760df4` 上复核。表中四行各覆盖两种协议。只模拟 HTTP 200 的分类，不执行工具或调用服务。
+2026-12-12 在源码 `d2612483272dc77a048835609dbd5ce30b760df4` 上复核。每个条件分别模拟两种协议的 HTTP 200。只验证响应分类，未执行工具或访问服务。
 
-| 合成条件 | 远端状态与分类 | 交付与用量 |
+| 条件 | 远端状态与分类 | 业务输出与用量观察 |
 | --- | --- | --- |
-| 完整普通对象 | `terminal / OK` | 输出 `{}`，用量缺失 |
-| 只有原生工具调用 | `terminal / OUTPUT_INVALID` | 无输出，用量缺失 |
-| 合法对象与工具调用同现，Chat 仍标记 `stop` | `terminal / OUTPUT_INVALID` | 不交付其中的对象。保留已知用量 |
-| 同一普通响应的字节可解析，但捕获标记为不完整 | `unknown / OUTCOME_UNKNOWN` | 无输出，不推定终结或零成本 |
+| json | `terminal / OK` | 完整对象，未报告用量 |
+| named | `terminal / OK` | JSON 正文内有名为 `tool_calls` 的普通键。保留原文，未报告用量 |
+| tool | `terminal / OUTPUT_INVALID` | 只有原生调用，无业务输出，未报告用量 |
+| mixed | `terminal / OUTPUT_INVALID` | 合法正文与原生调用同时存在，Chat 仍标为 `stop`。拒绝业务输出，保留 1、2、3 的输入、输出与总量 |
+| valid | `terminal / OK` | 完整对象，用量为 1、2、3 |
+| partial | `unknown / OUTCOME_UNKNOWN` | 响应与 valid 相同但捕获不完整，无业务输出，三项用量均未知 |
+| bad_total | `terminal / OK` | 对象合格，1 + 2 与报告的 4 不符。用量标为 `invalid`，保留三项报告值 |
 
-只有工具调用的反例也缺少正常答案，单独使用它无法证明实现检查了两者混合的情况。示例用显式异常报告偏差，在 Python 优化模式下也生效。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
+[用量解析](../src/infra_model_runtime/protocol.py#L89-L122)与输出分类分开。检查用量标签时也检查每个值及其类型，防止互换输入输出或把未知补零。分类函数返回 `OK` 只说明该层输出合格，不能由此推断结算、可读性或实际采用。示例在 Python 优化模式下也会显式报告偏差。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
 
 ## 如果消费者需要原生工具调用
 
