@@ -26,12 +26,16 @@ if Path(protocol.__file__).resolve() != src / "infra_model_runtime/protocol.py":
     raise RuntimeError("Expected the source checkout")
 
 def check(adapter, case, body, complete, code, text, expected_usage):
-    raw = json.dumps(dict(id="test-id", model="test-model", **body)).encode()
+    envelope = dict(id="test-id", model="test-model", **body)
+    if case == "no_id":
+        del envelope["id"]
+    raw = json.dumps(envelope).encode()
     r = protocol.interpret(adapter, 200, raw, complete)
     u = r["usage"]
     counts = (u["input_tokens"], u["output_tokens"], u["total_tokens"])
     got = (r["remote_state"], r["code"], r["output_text"], u["status"], *counts)
-    want = ("terminal" if complete else "unknown", code, text, *expected_usage)
+    state = "unknown" if case in ("partial", "no_id") else "terminal"
+    want = (state, code, text, *expected_usage)
     if got != want or any(n is not None and type(n) is not int for n in counts):
         raise RuntimeError((adapter, case, want, got))
     print(adapter, case, got)
@@ -49,6 +53,8 @@ cases = [
     ("valid", True, "OK", "{}", known),
     ("partial", False, "OUTCOME_UNKNOWN", None, missing),
     ("bad_total", True, "OK", "{}", invalid),
+    ("no_id", True, "OUTCOME_UNKNOWN", None, known),
+    ("over", True, "OK", "{}", ("known", 1, 40, 41)),
 ]
 fn = dict(name="lookup", arguments="{}")
 call = dict(type="function_call", call_id="call_1", **fn)
@@ -65,10 +71,11 @@ for case, complete, code, text, expected_usage in cases:
     finish = "tool_calls" if case == "tool" else "stop"
     chat = dict(object="chat.completion", choices=[
         dict(index=0, message=message, finish_reason=finish)])
-    if case in ("valid", "mixed", "partial", "bad_total"):
-        total = 4 if case == "bad_total" else 3
-        resp["usage"] = dict(input_tokens=1, output_tokens=2, total_tokens=total)
-        chat["usage"] = dict(prompt_tokens=1, completion_tokens=2, total_tokens=total)
+    if case in ("valid", "mixed", "partial", "bad_total", "no_id", "over"):
+        output = 40 if case == "over" else 2
+        total = 4 if case == "bad_total" else 1 + output
+        resp["usage"] = dict(input_tokens=1, output_tokens=output, total_tokens=total)
+        chat["usage"] = dict(prompt_tokens=1, completion_tokens=output, total_tokens=total)
     for adapter, data in [("openai_responses", resp), ("openai_chat", chat)]:
         check(adapter, case, data, complete, code, text, expected_usage)
 ```
@@ -84,8 +91,28 @@ for case, complete, code, text, expected_usage in cases:
 | valid | `terminal / OK` | 完整对象，用量为 1、2、3 |
 | partial | `unknown / OUTCOME_UNKNOWN` | 响应与 valid 相同但捕获不完整，无业务输出，三项用量均未知 |
 | bad_total | `terminal / OK` | 对象合格，1 + 2 与报告的 4 不符。用量标为 `invalid`，保留三项报告值 |
+| no_id | `unknown / OUTCOME_UNKNOWN` | 捕获完整，缺响应 ID。无输出，仍保留 1、2、3 的用量报告 |
+| over | `terminal / OK` | 对象合格，1、40、41 的用量自洽。分类函数未接收原请求限额 |
 
 [用量解析](../src/infra_model_runtime/protocol.py#L89-L122)与输出分类分开。检查用量标签时也检查每个值及其类型，防止互换输入输出或把未知补零。分类函数返回 `OK` 只说明该层输出合格，不能由此推断结算、可读性或实际采用。示例在 Python 优化模式下也会显式报告偏差。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
+
+## 从分类结果到应用读取
+
+上段代码只调用 `protocol.interpret`。R2 在[应用原请求限额](../src/infra_model_runtime/model.py#L85-L97)后才确定调用结果，另按[用量观察](../src/infra_model_runtime/runtime.py#L465-L475)更新预留。消费方应通过 `ModelRuntime.status`、`read_result` 和 `budget` 分别核对。
+
+下表为独立的 R2 合成复核。用[串行测试夹具](../tests/test_r2_model.py#L16-L54)分别选择两种适配器，每个场景从空库开始，`output_limit=32`，用传输替身返回相应响应。已用与预留按输出 token 计，不能直接折算货币。两种适配器结果一致。
+
+| 条件 | R2 状态码 | 当前及历史读取 | 已用 / 仍预留 | 执行槽与隔离 |
+| --- | --- | --- | --- | --- |
+| valid | `OK` | 均可读 | 2 / 0 | 释放，未隔离 |
+| json，未报告用量 | `OK` | 均可读 | 0 / 32 | 释放，未隔离 |
+| mixed | `OUTPUT_INVALID` | 均不可读 | 2 / 0 | 释放，未隔离 |
+| partial | `OUTCOME_UNKNOWN` | 均不可读 | 0 / 32 | 占用，未隔离 |
+| no_id | `OUTCOME_UNKNOWN` | 均不可读 | 2 / 30 | 占用，未隔离 |
+| bad_total | `USAGE_CONTRACT_VIOLATION` | 均不可读 | 2 / 30 | 释放，隔离新发放 |
+| over | `USAGE_CONTRACT_VIOLATION` | 均不可读 | 40 / 0 | 释放，隔离新发放 |
+
+这里的不可读均为 `read_result` 返回错误 `UNAVAILABLE`。已用为零且仍有预留时，不能断言实际消耗为零。重新打开同一临时库、重放原提交并再次运行原请求后，读回、预算和状态保持一致，传输替身只收到一次调用。上述结果限于所列 R2 条件，宿主接入还要核对自身权限与业务资格。
 
 ## 如果消费者需要原生工具调用
 
