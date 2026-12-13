@@ -129,6 +129,50 @@ class R2ModelTests(unittest.TestCase):
         self.assertEqual(self.runtime.budget().output_used,40)
         self.submit('next');self.error('QUARANTINED',lambda:self.run_job('next'))
 
+    def test_mixed_tool_output_without_id_and_invalid_usage_keeps_slot_and_quarantine(self):
+        for profile in ('openai', 'local'):
+            with self.subTest(profile=profile):
+                cfg = configuration()
+                cfg['active_profile'] = profile
+                adapter = cfg['profiles'][profile]['adapter']
+                path = self.path.with_name(profile + '.sqlite')
+                self.runtime = ModelRuntime.create(path, encoded(cfg))
+                self.approve(profile)
+                request, receipt = self.submit()
+                body = json.loads(response(adapter))
+                del body['id']
+                body['usage']['total_tokens'] += 1
+                fn = dict(name='lookup', arguments='{}')
+                if adapter == 'openai_responses':
+                    body['output'].append(dict(type='function_call', call_id='call_1', **fn))
+                else:
+                    message = body['choices'][0]['message']
+                    message['tool_calls'] = [dict(type='function', id='call_1', function=fn)]
+                meta = dict(status=200, complete=True, sent='response_received')
+                self.mock.reset_mock()
+                self.mock.side_effect = [(meta, encoded(body))]
+                status = self.run_job()
+                self.assertEqual((status.remote_state, status.usage_status, status.code),
+                                 ('unknown', 'invalid', 'USAGE_CONTRACT_VIOLATION'))
+                self.assertFalse(status.call.terminal)
+                self.assertEqual(status.call.outcome, 'unknown')
+                self.assertFalse(status.call.usage_final)
+                budget = self.runtime.budget()
+                self.assertEqual((budget.output_used, budget.output_reserved,
+                                  budget.execution_occupied, budget.quarantined), (2, 30, 1, True))
+
+                self.runtime = ModelRuntime(path)
+                self.assertEqual(self.runtime.submit(request), receipt)
+                self.assertEqual(self.run_job(), status)
+                for history in (False, True):
+                    with self.assertRaises(RuntimeFailure) as caught:
+                        self.runtime.read_result('example', 'job', history=history)
+                    self.assertEqual(caught.exception.code, 'UNAVAILABLE')
+                self.submit('next')
+                self.error('QUARANTINED', lambda: self.run_job('next'))
+                self.assertEqual(self.runtime.budget(), budget)
+                self.mock.assert_called_once()
+
     def test_timeout_keeps_unknown_and_original_cancel_does_not_refund(self):
         self.mock.side_effect=lambda *a:(dict(status=None,complete=False,sent='maybe_sent'),b'')
         self.submit();result=self.run_job();self.assertFalse(result.call.terminal)
