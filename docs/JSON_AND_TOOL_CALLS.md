@@ -27,16 +27,16 @@ if Path(protocol.__file__).resolve() != src / "infra_model_runtime/protocol.py":
 
 def check(adapter, case, body, complete, code, text, expected_usage):
     envelope = dict(id="test-id", model="test-model", **body)
-    if case == "no_id":
+    if case in ("no_id", "mixed_no_id"):
         del envelope["id"]
     raw = json.dumps(envelope).encode()
     r = protocol.interpret(adapter, 200, raw, complete)
     u = r["usage"]
     counts = (u["input_tokens"], u["output_tokens"], u["total_tokens"])
     got = (r["remote_state"], r["code"], r["output_text"], u["status"], *counts)
-    state = "unknown" if case in ("partial", "no_id") else "terminal"
+    state = "unknown" if case in ("partial", "no_id", "mixed_no_id") else "terminal"
     want = (state, code, text, *expected_usage)
-    if got != want or any(n is not None and type(n) is not int for n in counts):
+    if r["capture_complete"] is not complete or got != want or any(n is not None and type(n) is not int for n in counts):
         raise RuntimeError((adapter, case, want, got))
     print(adapter, case, got)
 
@@ -56,6 +56,8 @@ cases = [
     ("embedded_mixed", True, "OUTPUT_INVALID", None, known),
     ("tool", True, "OUTPUT_INVALID", None, missing),
     ("mixed", True, "OUTPUT_INVALID", None, known),
+    ("mixed_no_id", True, "OUTCOME_UNKNOWN", None, known),
+    ("mixed_bad_total", True, "OUTPUT_INVALID", None, invalid),
     ("valid", True, "OK", "{}", known),
     ("partial", False, "OUTCOME_UNKNOWN", None, missing),
     ("bad_total", True, "OK", "{}", invalid),
@@ -66,7 +68,7 @@ for case, complete, code, text, expected_usage in cases:
     content = named if case == "named" else "{}"
     if case in ("embedded", "embedded_mixed"):
         content = embedded
-    mixed = case in ("mixed", "embedded_mixed")
+    mixed = case in ("mixed", "embedded_mixed", "mixed_no_id", "mixed_bad_total")
     msg = dict(type="message", role="assistant", status="completed",
                content=[dict(type="output_text", text=content)])
     outputs = [call] if case == "tool" else [msg, call] if mixed else [msg]
@@ -79,7 +81,7 @@ for case, complete, code, text, expected_usage in cases:
         dict(index=0, message=message, finish_reason=finish)])
     if mixed or case in ("embedded", "valid", "partial", "bad_total", "no_id", "over"):
         output = 40 if case == "over" else 2
-        total = 4 if case == "bad_total" else 1 + output
+        total = 4 if case in ("bad_total", "mixed_bad_total") else 1 + output
         resp["usage"] = dict(input_tokens=1, output_tokens=output, total_tokens=total)
         chat["usage"] = dict(prompt_tokens=1, completion_tokens=output, total_tokens=total)
     for adapter, data in [("openai_responses", resp), ("openai_chat", chat)]:
@@ -96,6 +98,8 @@ for case, complete, code, text, expected_usage in cases:
 | embedded_mixed | `terminal / OUTPUT_INVALID` | 与 embedded 正文完全相同，另含协议层调用。拒绝业务输出，仍保留 1、2、3 的用量 |
 | tool | `terminal / OUTPUT_INVALID` | 只有原生调用，无业务输出，未报告用量 |
 | mixed | `terminal / OUTPUT_INVALID` | 合法正文与原生调用同时存在，Chat 仍标为 `stop`。拒绝业务输出，保留 1、2、3 的输入、输出与总量 |
+| mixed_no_id | `unknown / OUTCOME_UNKNOWN` | 与 mixed 相比只缺响应 ID。保留用量，不据完成标记认定远端已终结 |
+| mixed_bad_total | `terminal / OUTPUT_INVALID` | 与 mixed 相比只将总量改成 4。无业务输出，用量标为 `invalid` |
 | valid | `terminal / OK` | 完整对象，用量为 1、2、3 |
 | partial | `unknown / OUTCOME_UNKNOWN` | 响应与 valid 相同但捕获不完整，无业务输出，三项用量均未知 |
 | bad_total | `terminal / OK` | 对象合格，1 + 2 与报告的 4 不符。用量标为 `invalid`，保留三项报告值 |
@@ -124,7 +128,20 @@ for case, complete, code, text, expected_usage in cases:
 
 这里的不可读均为 `read_result` 返回错误 `UNAVAILABLE`。已用为零且仍有预留时，不能断言实际消耗为零。重新打开同一临时库、重放原提交并再次运行原请求后，读回、预算和状态保持一致，传输替身只收到一次调用。上述结果限于所列 R2 条件，宿主接入还要核对自身权限与业务资格。
 
-2026-12-13 另将上面十一种响应分别送入两种适配器的 R2 传输替身。对新增的一对样例，`embedded` 的当前和历史读取均原样返回 JSON 文本，`embedded_mixed` 均返回 `UNAVAILABLE`。两组都计入 2 个输出 token，释放预留和执行槽。重开临时库后，以同一输入重放原登记和运行，读回与预算保持，未再次发送。这里复核的是普通重开，下节的中断检查仍限于表中七种响应。
+2026-12-13 首轮另将上表除 `mixed_no_id`、`mixed_bad_total` 外的十一种响应分别送入两种适配器的 R2 传输替身。对新增的一对样例，`embedded` 的当前和历史读取均原样返回 JSON 文本，`embedded_mixed` 均返回 `UNAVAILABLE`。两组都计入 2 个输出 token，释放预留和执行槽。重开临时库后，以同一输入重放原登记和运行，读回与预算保持，未再次发送。这里复核的是普通重开。
+
+### 混合输出同时缺少身份或用量异常
+
+在两种适配器上分别固定 `mixed` 的正文、原生调用及完成标记，每次只改一个字段。两项对照都没有可交付结果，但核对方向不同。
+
+| 条件 | R2 状态码 | 已用 / 仍预留 | 执行槽与隔离 |
+| --- | --- | --- | --- |
+| mixed_no_id | `OUTCOME_UNKNOWN` | 2 / 30 | 占用，未隔离 |
+| mixed_bad_total | `USAGE_CONTRACT_VIOLATION` | 2 / 30 | 释放，隔离新发放 |
+
+缺少响应 ID 时，先保留已报告的输出用量，不能据协议内容确认终结。总量矛盾时，协议层已拒绝输出，R2 仍会[优先报告用量异常](../src/infra_model_runtime/model.py#L85-L97)。仅看预算数字或仅看业务结果不可读，都分不出这两个场景。核对原请求时同时查看 `status(namespace, request_id)` 返回的 `call.terminal`、`usage_status` 和 `budget()` 返回的 `execution_occupied`、`quarantined`。
+
+本轮各取 13 种响应，分别经两种 R2 适配器核对。每个场景在重开前后各做当前、历史两次读取，共 104 次。再次登记并运行原请求后，预算与状态保持，每个场景只有一次模拟发送。下节三个中断点仍按最初七种场景统计。
 
 ### 进程中断后先核对原调用
 
