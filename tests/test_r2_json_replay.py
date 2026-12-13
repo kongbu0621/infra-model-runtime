@@ -14,6 +14,7 @@ from unittest.mock import patch
 import infra_model_runtime
 from infra_model_runtime import Generation, HostedModelRuntime, ModelRuntime, RuntimeFailure, protocol, transport
 from infra_model_runtime._boundary import encoded
+from infra_model_runtime.contracts import encode, fingerprint
 from r2_fixtures import CONTRACT, configuration, response
 from test_r2_control_recovery import AccountingApp
 from test_r3_hosted import Content, Host
@@ -96,7 +97,7 @@ class IntegerReplayTests(unittest.TestCase):
                         self.assertEqual(json.loads(data), [limit, value])
 
 
-class LegacyIntegerReplayTests(unittest.TestCase):
+class ReplayStore(unittest.TestCase):
     meta = dict(status=200, complete=True, sent='response_received')
 
     def setup_store(self, hosted):
@@ -127,6 +128,8 @@ class LegacyIntegerReplayTests(unittest.TestCase):
     def reopen(self, limits=None):
         return self.kind(self.path, self.app, legacy_integer_limits=limits, **self.kw)
 
+
+class LegacyIntegerReplayTests(ReplayStore):
     def test_original_response_only_and_no_repeat_settlement(self):
         for hosted in (False, True):
             for limit, size, old, new in ((640, 641, 'OUTPUT_INVALID', 'OK'),
@@ -189,3 +192,37 @@ class LegacyIntegerReplayTests(unittest.TestCase):
             self.reopen({key: 640})
         with patch.object(transport, 'invoke', side_effect=AssertionError('resent')):
             self.assertEqual(self.reopen().recover('example', 'job').code, 'OK')
+
+    def test_legacy_key_cannot_authorize_an_approval_from_a_later_revision(self):
+        for hosted in (False, True):
+            with self.subTest(hosted=hosted):
+                runtime = self.setup_store(hosted)
+                text = '{"tool_calls":[],"n":' + '9' * 4301 + '}'
+                with patch.object(protocol, 'MAX_INTEGER_DIGITS', 10000), \
+                        patch.object(transport, 'invoke', return_value=(self.meta, response(text=text))):
+                    self.assertEqual(runtime.run('example', 'job').code, 'OK')
+                    key = runtime.copy_payload('example', 'job', 'response', self.port)
+                runtime = self.reopen({key: 10000})
+                runtime.revoke('withdraw', 'openai')
+                runtime.configure('cfg2', 1, encoded(configuration()))
+                runtime.approve('replacement', 'openai', account='synthetic', service_revision='fixture',
+                                capability_contract=CONTRACT)
+                if hosted:
+                    with self.assertRaisesRegex(RuntimeFailure, 'STALE'):
+                        runtime.read_result('example', 'job')
+                self.assertEqual(runtime.read_result('example', 'job', history=True), text)
+                # A writer saved the wrong approval pointer with a matching checksum.
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    job = json.loads(db.execute('SELECT body FROM rt_model_jobs').fetchone()[0])
+                    job['approval_id'] = 'replacement'
+                    db.execute('UPDATE rt_model_jobs SET body=?,digest=?', (encode(job), fingerprint(job)))
+                before = self.path.read_bytes()
+                with patch.object(self.port, 'read', side_effect=AssertionError('external read')), \
+                        patch.object(transport, 'invoke', side_effect=AssertionError('resent')):
+                    with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
+                        self.reopen({key: 10000})
+                    with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
+                        runtime.read_result('example', 'job')
+                    with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
+                        runtime.recover('example', 'job')
+                self.assertEqual(self.path.read_bytes(), before)

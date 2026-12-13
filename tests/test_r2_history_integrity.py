@@ -121,6 +121,39 @@ class ModelHistoryTests(unittest.TestCase):
         self.assertEqual(self.runtime.budget(),budget)
         self.assertEqual((budget.issued_calls,budget.output_reserved,budget.execution_occupied),(1,32,1))
 
+    def test_numeric_equality_cannot_change_frozen_profile_types(self):
+        original = self.path.read_bytes()
+        for field in ('timeout_seconds', 'max_input_bytes', 'max_output_tokens'):
+            with self.subTest(field=field):
+                self.path.write_bytes(original)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    job = json.loads(db.execute('SELECT body FROM rt_model_jobs').fetchone()[0])
+                    job['profile'][field] = float(job['profile'][field])
+                    db.execute('UPDATE rt_model_jobs SET body=?,digest=?', (encode(job), fingerprint(job)))
+                self.rejects_without_repair()
+
+    def test_approval_replaced_before_registration_revision_is_ineligible(self):
+        # Replacement and revocation in revision 1 must both exclude later
+        # registrations, even with an identical target, wire and contract.
+        original = self.path.read_bytes()
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                self.path.write_bytes(original)
+                if revoke:
+                    self.runtime.revoke('withdraw', 'openai')
+                self.runtime.approve('replacement', 'openai', account='synthetic',
+                                     service_revision='fixture', capability_contract=CONTRACT)
+                self.runtime.configure('cfg2', 1, encoded(self.cfg))
+                self.runtime.submit(Generation('example', 'later', 'answer', 'Synthetic', ('openai',),
+                                               32, self.request.deadline_ms))
+                self.assertEqual(ModelRuntime(self.path).submit(self.request), self.receipt)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    job = json.loads(db.execute("SELECT body FROM rt_model_jobs WHERE request_id='later'").fetchone()[0])
+                    job['approval_id'] = 'approval'
+                    db.execute("UPDATE rt_model_jobs SET body=?,digest=? WHERE request_id='later'",
+                               (encode(job), fingerprint(job)))
+                self.rejects_without_repair()
+
     def test_missing_model_schema_is_an_integrity_error(self):
         original=self.path.read_bytes()
         for name in ('rt_model_meta','rt_model_configs','rt_model_controls','rt_model_jobs','rt_model_payloads','rt_model_copies'):

@@ -9,11 +9,12 @@ import unittest
 from typing import NamedTuple
 from unittest.mock import patch
 
-from infra_model_runtime import Generation, HostedModelRuntime, RuntimeFailure
+from infra_model_runtime import Generation, HostedModelRuntime, RuntimeFailure, transport
 from infra_model_runtime._boundary import encoded
 from r2_fixtures import CONTRACT, configuration, response
 from test_r2_http import server
 from test_r3_hosted import App, Content, Host
+from test_r2_json_replay import ReplayStore
 
 
 class Expected(NamedTuple):
@@ -171,3 +172,95 @@ class ToolDeliveryTests(unittest.TestCase):
                      capability_contract=CONTRACT)
         self.denied('STALE', runtime.read_result, *key)
         self.assertEqual(runtime.read_result(*key, history=True), text)
+
+
+class ContentGrantTests(ReplayStore):
+    def change_read(self, runtime, allowed):
+        runtime.change_application('grant' if allowed else 'withdraw', 'set-read',
+            lambda tx, cmd: tx.execute('UPDATE app_state SET readable=?', (int(allowed),)))
+
+    def test_revoked_run_stops_before_publishing_input_or_wire(self):
+        runtime = self.setup_store(True)
+        self.change_read(runtime, False)
+        before = self.path.read_bytes()
+        with patch.object(self.port, 'read', side_effect=AssertionError('external read')), \
+                self.assertRaisesRegex(RuntimeFailure, 'DENIED'):
+            runtime.run('example', 'job')
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.port.writes, 0)
+        self.assertEqual(runtime.budget().issued_calls, 0)
+
+    def test_revocation_during_lookup_stops_new_writes_and_allows_original_retry(self):
+        for hosted, operation in ((False, 'copy'), (True, 'copy'), (True, 'run')):
+            for role in ('input', 'wire'):
+                with self.subTest(hosted=hosted, operation=operation, role=role):
+                    runtime = self.setup_store(hosted)
+                    peer = self.reopen()
+                    original = self.port.read
+                    absent = []
+
+                    def withdraw(key):
+                        found = original(key)
+                        if key.role == role and found is None:
+                            absent.append(key)
+                            self.change_read(peer, False)
+                        return found
+
+                    with patch.object(self.port, 'read', side_effect=withdraw), \
+                            self.assertRaisesRegex(RuntimeFailure, 'DENIED'):
+                        if operation == 'copy':
+                            runtime.copy_payload('example', 'job', role, self.port)
+                        else:
+                            runtime.run('example', 'job')
+                    self.assertEqual(len(absent), 1)
+                    self.assertNotIn(absent[0], self.port.data)
+                    self.assertEqual(self.port.writes, int(operation == 'run' and role == 'wire'))
+                    self.assertEqual(runtime.budget().issued_calls, 0)
+                    self.change_read(peer, True)
+                    result = self.reopen().copy_payload('example', 'job', role, self.port)
+                    self.assertEqual(result, absent[0])
+                    self.assertEqual(self.port.data[result], runtime.read_payload('example', 'job', role))
+
+    def test_pending_response_copy_and_settlement_keep_distinct_read_rules(self):
+        runtime = self.setup_store(True)
+        key = 'example', 'job'
+        raw = response(text='{"tool_calls":[]}')
+        put = self.port.put_if_absent
+
+        def unavailable(slot, data):
+            if slot.role == 'response':
+                raise OSError('content store unavailable')
+            put(slot, data)
+
+        with patch.object(transport, 'invoke', return_value=(self.meta, raw)) as send:
+            with patch.object(self.port, 'put_if_absent', side_effect=unavailable), self.assertRaises(OSError):
+                runtime.run(*key)
+            self.assertEqual(runtime.budget().output_reserved, 32)
+            self.assertEqual(self.port.writes, 2)
+            peer = self.reopen()
+            read = self.port.read
+
+            def withdraw(slot):
+                value = read(slot)
+                self.assertEqual(slot.role, 'response')
+                self.assertIsNone(value)
+                self.change_read(peer, False)
+                return value
+
+            with patch.object(self.port, 'read', side_effect=withdraw), self.assertRaisesRegex(RuntimeFailure, 'DENIED'):
+                runtime.copy_payload(*key, 'response', self.port)
+            self.assertEqual(self.port.writes, 2)
+            self.assertEqual(runtime.budget().output_reserved, 32)
+            with self.assertRaisesRegex(RuntimeFailure, 'DENIED'):
+                self.reopen().recover(*key)
+            self.assertEqual(self.port.writes, 3)
+            self.assertEqual(runtime.budget().output_used, 2)
+            self.assertEqual(runtime.budget().output_reserved, 0)
+            self.change_read(peer, True)
+            self.assertEqual(runtime.run(*key).code, 'OK')
+            self.assertEqual(runtime.read_payload(*key, 'response'), raw)
+            self.assertEqual(runtime.read_result(*key), '{"tool_calls":[]}')
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(self.port.writes, 3)
+            with closing(sqlite3.connect(self.path)) as db:
+                self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))

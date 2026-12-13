@@ -223,6 +223,7 @@ class _ModelStore(Runtime):
             require(len(histories) == meta['control_count'], 'INTEGRITY_FAILURE')
             require(sorted(i['sequence'] for i in histories.values()) == list(range(1, len(histories)+1)), 'INTEGRITY_FAILURE')
             expected_approvals = {}
+            approved_at, replaced_at = {}, {}
             current_revision = 1
             historical_cfg = self._data(db, 'rt_model_configs', current_revision)
             for key, item in sorted(histories.items(), key=lambda pair: pair[1]['sequence']):
@@ -234,9 +235,16 @@ class _ModelStore(Runtime):
                     current_revision += 1
                     historical_cfg = intent['config']
                 elif item['operation'] == 'approve':
-                    require(historical_cfg['profiles'].get(intent['profile_name']) == intent['profile'], 'INTEGRITY_FAILURE')
+                    require(intent['profile_name'] in historical_cfg['profiles'] and
+                            encode(historical_cfg['profiles'][intent['profile_name']]) == encode(intent['profile']),
+                            'INTEGRITY_FAILURE')
+                    approved_at[key] = current_revision
                 if item['operation'] in ('approve', 'revoke'):
-                    expected_approvals[intent['profile_name']] = key
+                    name = intent['profile_name']
+                    previous = expected_approvals.get(name)
+                    if previous in approved_at:
+                        replaced_at[previous] = current_revision
+                    expected_approvals[name] = key
             require(current_revision == meta['revision'], 'INTEGRITY_FAILURE')
             require(control['approvals'] == expected_approvals, 'INTEGRITY_FAILURE')
             require(db.execute('SELECT count(*) FROM rt_model_meta').fetchone()[0] == 1, 'INTEGRITY_FAILURE')
@@ -253,13 +261,23 @@ class _ModelStore(Runtime):
                 require(r.version == 'r2.request.v1', 'INTEGRITY_FAILURE')
                 job = self._job(db, ns, rid)
                 require(set(job) == {'profile', 'approval_id', 'wire_length', 'capture', 'dispatch_at_ms', 'dispatch_deadline_ms'}, 'INTEGRITY_FAILURE')
-                frozen = self._data(db, 'rt_model_configs', call['configuration_revision'])
+                revision = call['configuration_revision']
+                frozen = self._data(db, 'rt_model_configs', revision)
                 name = call['profile']['name']
-                require(frozen['active_profile'] == name and frozen['profiles'][name] == job['profile'], 'INTEGRITY_FAILURE')
+                require(frozen['active_profile'] == name and
+                        encode(frozen['profiles'][name]) == encode(job['profile']), 'INTEGRITY_FAILURE')
                 require(encode(call['profile']) == encode(asdict(next(p for p in _core(frozen).profiles if p.name == name))), 'INTEGRITY_FAILURE')
-                approval = histories[job['approval_id']]
-                require(approval['operation'] == 'approve' and approval['intent']['profile'] == job['profile'] and
-                        approval['intent']['profile_name'] == name, 'INTEGRITY_FAILURE')
+                approval_id = job['approval_id']
+                identifier(approval_id)
+                # Registration records a revision, not a control sequence. Both
+                # endpoints are inclusive: withdrawal may follow registration
+                # without advancing the configuration revision.
+                require(approval_id in approved_at and
+                        approved_at[approval_id] <= revision <= replaced_at.get(approval_id, meta['revision']),
+                        'INTEGRITY_FAILURE')
+                approval = histories[approval_id]
+                require(approval['intent']['profile_name'] == name and
+                        encode(approval['intent']['profile']) == encode(job['profile']), 'INTEGRITY_FAILURE')
                 require(self._payload(db, ns, rid, 'input') == r.input_text.encode('utf-8'), 'INTEGRITY_FAILURE')
                 _, wire = protocol.prepare(job['profile'], r.input_text, r.output_limit, approval['intent']['contract'])
                 require(wire == self._payload(db, ns, rid, 'wire') and type(job['wire_length']) is int and job['wire_length'] == len(wire), 'INTEGRITY_FAILURE')
@@ -419,11 +437,16 @@ class ModelRuntime:
             s._save_payload(db, ns, rid, 'wire', wire)
             return receipt
 
+    def _readable_call(self, db, namespace, request_id):
+        s = self._store
+        call = s._call(db, namespace, request_id)
+        s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+        return call
+
     def _snapshot(self, namespace, request_id):
         identifier(namespace);identifier(request_id);s = self._store
         with s._transaction(('snapshot', namespace, request_id), readonly=True) as db:
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            call = self._readable_call(db, namespace, request_id)
             return call, s._job(db, namespace, request_id)
 
     def status(self, namespace, request_id):
@@ -514,8 +537,7 @@ class ModelRuntime:
         identifier(namespace);identifier(request_id)
         require(role in ('input', 'wire', 'response'));s = self._store
         with s._transaction(('payload', namespace, request_id, role), readonly=True) as db:
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            self._readable_call(db, namespace, request_id)
             if role == 'response':
                 # Absence before capture is a normal state. Once capture exists,
                 # the audited payload must exist too, including a zero-byte body.
@@ -531,8 +553,7 @@ class ModelRuntime:
         s = self._store
         with s._transaction(('copy-intent', namespace, request_id, role)) as db:
             # Order the export grant with application revocation before external I/O.
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            self._readable_call(db, namespace, request_id)
             key = ContentKey(s._metadata(db)['store_id'], namespace, request_id, role,
                              hashlib.sha256(raw).hexdigest(), len(raw))
             row = db.execute('SELECT body,digest FROM rt_model_copies WHERE namespace=? AND request_id=? AND role=?',
@@ -548,6 +569,11 @@ class ModelRuntime:
         found = port.read(key)
         require(port.identity == target, 'STALE')
         if found is None:
+            # The external lookup ran outside SQLite. A revocation committed
+            # during that lookup must stop a write that has not yet started.
+            with s._transaction(('copy-write-check', namespace, request_id, role), readonly=True) as db:
+                self._readable_call(db, namespace, request_id)
+            require(port.identity == target, 'STALE')
             port.put_if_absent(key, raw)
             require(port.identity == target, 'STALE')
             found = port.read(key)
@@ -555,8 +581,7 @@ class ModelRuntime:
         require(port.identity == target, 'STALE')
         with s._transaction(('copy-verified', namespace, request_id, role)) as db:
             # Application read permission may have changed while external I/O ran.
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            self._readable_call(db, namespace, request_id)
             item['verified'] = True
             db.execute('UPDATE rt_model_copies SET body=?,digest=? WHERE namespace=? AND request_id=? AND role=?',
                        (encode(item), fingerprint(item), namespace, request_id, role))

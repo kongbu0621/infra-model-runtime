@@ -266,14 +266,16 @@ class HostedModelRuntime(ModelRuntime):
         instance._store = store
         return instance
 
-    def _content(self, namespace, request_id, role, *, confirm=False):
+    def _content(self, namespace, request_id, role, *, operation):
+        """Read confirmed content, copy a payload, or settle an original response."""
         identifier(namespace); identifier(request_id)
         require(role in ('input', 'wire', 'response'))
+        require(operation in ('read', 'copy') or (operation == 'settle' and role == 'response'))
+        confirm = operation != 'read'
         s = self._store
         with s._transaction(('content-intent', namespace, request_id, role), readonly=not confirm) as db:
-            call = s._call(db, namespace, request_id)
-            if not confirm:
-                s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            if operation != 'settle':
+                self._readable_call(db, namespace, request_id)
             if role == 'response':
                 require(s._job(db, namespace, request_id)['capture'] is not None, 'UNAVAILABLE')
             raw = s._payload(db, namespace, request_id, role)
@@ -301,6 +303,8 @@ class HostedModelRuntime(ModelRuntime):
                 current = s._unpack(db.execute(
                     'SELECT body,digest FROM rt_model_copies WHERE namespace=? AND request_id=? AND role=?',
                     (namespace, request_id, role)).fetchone())
+                if operation != 'settle':
+                    self._readable_call(db, namespace, request_id)
             require(_binding(s.host, s.content, s.closed_history) == s.binding, 'STALE')
             if not current['verified']:
                 s.content.put_if_absent(key, raw)
@@ -317,8 +321,7 @@ class HostedModelRuntime(ModelRuntime):
                 db.execute('UPDATE rt_model_copies SET body=?,digest=? WHERE namespace=? AND request_id=? AND role=?',
                            (encode(item), fingerprint(item), namespace, request_id, role))
             else:
-                call = s._call(db, namespace, request_id)
-                s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+                self._readable_call(db, namespace, request_id)
         return key, found
 
     def run(self, namespace, request_id):
@@ -329,7 +332,7 @@ class HostedModelRuntime(ModelRuntime):
             return self.recover(namespace, request_id)
         if not call['cancelled']:
             for role in ('input', 'wire'):
-                self._content(namespace, request_id, role, confirm=True)
+                self._content(namespace, request_id, role, operation='copy')
         return super().run(namespace, request_id)
 
     def recover(self, namespace, request_id):
@@ -339,7 +342,7 @@ class HostedModelRuntime(ModelRuntime):
         with s._transaction(('capture-state', namespace, request_id), readonly=True) as db:
             job = s._job(db, namespace, request_id)
         if job['capture'] is not None:
-            self._content(namespace, request_id, 'response', confirm=True)
+            self._content(namespace, request_id, 'response', operation='settle')
         # Base recover returns status (permission checked) after committing.
         return super().recover(namespace, request_id)
 
@@ -355,7 +358,7 @@ class HostedModelRuntime(ModelRuntime):
             None if result is None else result['usage']['status'], job['profile']['model'])
 
     def read_payload(self, namespace, request_id, role):
-        return self._content(namespace, request_id, role)[1]
+        return self._content(namespace, request_id, role, operation='read')[1]
 
     def read_result(self, namespace, request_id, *, history=False, now_ms=None):
         # Check eligibility before external reads and again at final delivery.
@@ -368,6 +371,6 @@ class HostedModelRuntime(ModelRuntime):
         require(port is self._store.content, 'DENIED')
         # Explicit copy is a user-visible read, unlike internal persistence.
         self._snapshot(namespace, request_id)
-        key = self._content(namespace, request_id, role, confirm=True)[0]
+        key = self._content(namespace, request_id, role, operation='copy')[0]
         self._snapshot(namespace, request_id)
         return key

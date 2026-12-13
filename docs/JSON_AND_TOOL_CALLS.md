@@ -129,7 +129,7 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 跨进程重放时的整数边界
 
-同一响应在结算和重开数据库时都会被解析。旧版直接使用 Python 进程的十进制整数转换上限。响应正文中一个 641 位整数就可能在写入进程中通过，在上限为 640 的读取进程中被拒绝。反过来，放宽上限也可能让先前拒绝的整数通过解析。两种变化都可能令[历史核对](../src/infra_model_runtime/model.py#L274-L286)误报 `INTEGRITY_FAILURE`，阻止重开原库。
+同一响应在结算和重开数据库时都会被解析。旧版直接使用 Python 进程的十进制整数转换上限。响应正文中一个 641 位整数就可能在写入进程中通过，在上限为 640 的读取进程中被拒绝。反过来，放宽上限也可能让先前拒绝的整数通过解析。两种变化都可能令[历史核对](../src/infra_model_runtime/model.py#L292-L304)误报 `INTEGRITY_FAILURE`，阻止重开原库。
 
 [当前解析器](../src/infra_model_runtime/protocol.py#L16-L85)对两种协议默认都按单个整数最多 4300 位处理，负号不计入位数，不修改进程设置。位置不同，超限的后果也不同。
 
@@ -179,9 +179,9 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 进程中断后先核对原调用
 
-[`status`](../src/infra_model_runtime/model.py#L429-L437) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
+[`status`](../src/infra_model_runtime/model.py#L452-L460) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
 
-以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L479-L500)，再核对 `call`、读回和预算。
+以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L502-L523)，再核对 `call`、读回和预算。
 
 | 中断位置 | 新进程恢复前 | 本地恢复后 |
 | --- | --- | --- |
@@ -192,13 +192,13 @@ for case, complete, code, text, expected_usage in cases:
 
 ## R3 内容确认与业务读取
 
-[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L335-L344)。
+[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L338-L347)。
 
-**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L346-L355) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
+**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L349-L358) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
 
-**重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L102-L137)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
+**重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L103-L138)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
 
-**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L357-L365) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
+**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L360-L368) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
 
 | 响应条件 | 恢复后的状态码 | `usage_status` | `call.usage_final` | 已用 / 仍预留 |
 | --- | --- | --- | --- | --- |
@@ -213,9 +213,15 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 读取期间撤销批准
 
-即使第一行已经成功结算，交付时仍要核对[原目标和批准身份](../src/infra_model_runtime/hosted.py#L164-L174)。[双句柄测试](../tests/test_r3_tool_delivery.py#L155-L173)让第一次资格检查通过，再由另一句柄在读取响应内容期间撤销批准。这次 `read_result` 返回 `STALE`，再次读取也是如此。即使用新编号重新批准同一目标，原结果仍不能作为当前结果交付。测试中应用保留了历史读权，`history=True` 仍可读回原文。历史读取不能代替当前采用检查，也不授予执行工具的权限。
+即使第一行已经成功结算，交付时仍要核对[原目标和批准身份](../src/infra_model_runtime/hosted.py#L164-L174)。[双句柄测试](../tests/test_r3_tool_delivery.py#L156-L174)让第一次资格检查通过，再由另一句柄在读取响应内容期间撤销批准。这次 `read_result` 返回 `STALE`，再次读取也是如此。即使用新编号重新批准同一目标，原结果仍不能作为当前结果交付。测试中应用保留了历史读权，`history=True` 仍可读回原文。历史读取不能代替当前采用检查，也不授予执行工具的权限。
 
 区分默认目标切换与撤销批准。仅切换默认目标时，原目标配置和批准仍有效，测试宿主允许当前读取。取消原调用后，已成功结算的结果在当前读取时返回 `CANCELLED`，已发生的用量保留。以上读取结论限于所述 R3 条件，应用还可按自己的规则拒绝交付。
+
+### 复制与结算分别核对
+
+[复制和恢复测试](../tests/test_r3_tool_delivery.py#L177-L266)模拟响应第一次保存失败。用户主动复制时，如果应用在查询内容期间撤回读权，本次复制不再发起写入，原调用仍预留 32 个输出 token。随后按原请求恢复，运行库可以保存原响应并结算，返回状态时仍报 `DENIED`。恢复读权后可核对原文，模型只调用一次，应用只结算一次。详见 [R3 的内容确认顺序](R3_HOSTED_CONTRACT.md#正常链及失败接续)。
+
+原响应的历史整数上限只影响解析。[历史兼容测试](../tests/test_r2_json_replay.py#L196-L228)还核对了批准与请求的登记修订。即使响应字节和结算都能重现，若记录指向后续配置修订才产生的批准，也会拒绝打开。可核对的范围见 [R2 合同](R2_CONTRACT.md#响应整数与历史兼容)。
 
 ## 如果消费者需要原生工具调用
 
