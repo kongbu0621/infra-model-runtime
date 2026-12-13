@@ -182,7 +182,9 @@ for case, complete, code, text, expected_usage in cases:
 
 **确认前**，[`status`](../src/infra_model_runtime/hosted.py#L345-L354) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
 
-**恢复后**，在测试授予的读权下，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L356-L364) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
+**重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L102-L137)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
+
+**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L356-L364) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
 
 | 响应条件 | 恢复后的状态码 | `usage_status` | `call.usage_final` | 已用 / 仍预留 |
 | --- | --- | --- | --- | --- |
@@ -194,6 +196,12 @@ for case, complete, code, text, expected_usage in cases:
 | 在第五行基础上把总量加 1 | `USAGE_CONTRACT_VIOLATION` | invalid | false | 2 / 30 |
 
 前两行释放执行槽，后四行保持占用，最后一行还隔离新发放。`usage_status=known` 只表示这次报告的数值自洽，缺响应 ID 时仍不能确认最终用量。核对原始响应时，即使字节能解析成完整对象，也不能绕过 HTTP 状态、捕获完整性和业务读权，将其当成交付结果或工具授权。
+
+### 读取期间撤销批准
+
+即使第一行已经成功结算，交付时仍要核对[原目标和批准身份](../src/infra_model_runtime/hosted.py#L164-L174)。[双句柄测试](../tests/test_r3_tool_delivery.py#L155-L173)让第一次资格检查通过，再由另一句柄在读取响应内容期间撤销批准。这次 `read_result` 返回 `STALE`，再次读取也是如此。即使用新编号重新批准同一目标，原结果仍不能作为当前结果交付。测试中应用保留了历史读权，`history=True` 仍可读回原文。历史读取不能代替当前采用检查，也不授予执行工具的权限。
+
+区分默认目标切换与撤销批准。仅切换默认目标时，原目标配置和批准仍有效，测试宿主允许当前读取。取消原调用后，已成功结算的结果在当前读取时返回 `CANCELLED`，已发生的用量保留。以上读取结论限于所述 R3 条件，应用还可按自己的规则拒绝交付。
 
 ## 如果消费者需要原生工具调用
 

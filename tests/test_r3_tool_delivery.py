@@ -68,6 +68,7 @@ class ToolDeliveryTests(unittest.TestCase):
             db.execute("INSERT INTO materials VALUES ('source')")
             db.commit()
         app, host = App(), Host()
+        settle = self.enterContext(patch.object(app, 'settle', wraps=app.settle))
         content = Content(host)
         runtime = HostedModelRuntime.attach(path, encoded(cfg), app, host=host, content=content)
         runtime.approve('approval', profile, account='synthetic', service_revision='fixture',
@@ -98,7 +99,23 @@ class ToolDeliveryTests(unittest.TestCase):
         for history in (False, True):
             self.denied('UNAVAILABLE', runtime.read_result, *key, history=history)
 
+        settle.assert_not_called()
         runtime = HostedModelRuntime(path, app, host=host, content=content)
+        # Losing read permission can hide the return value of a committed recovery.
+        with patch.object(app, 'read', side_effect=RuntimeFailure('DENIED')):
+            self.denied('DENIED', runtime.recover, *key)
+            self.denied('DENIED', runtime.status, *key)
+            self.denied('DENIED', runtime.read_payload, *key, 'response')
+            if expected.code == 'OK':
+                for history in (False, True):
+                    self.denied('DENIED', runtime.read_result, *key, history=history)
+            settled_budget = runtime.budget()
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute('SELECT id, settled FROM app_calls').fetchall(), [('job', 1)])
+        settle.assert_called_once()
+        observation = settle.call_args.args[-1]
+        self.assertEqual(observation.output_text, text if expected.code == 'OK' else None)
+
         status = runtime.recover(*key)
         self.assertEqual((status.code, status.usage_status), (expected.code, expected.usage))
         self.assertEqual(status.call.terminal, expected.terminal)
@@ -111,11 +128,16 @@ class ToolDeliveryTests(unittest.TestCase):
             else:
                 self.denied('UNAVAILABLE', runtime.read_result, *key, history=history)
         budget = runtime.budget()
+        self.assertEqual(budget, settled_budget)
         self.assertEqual((budget.output_used, budget.output_reserved), (expected.used, expected.reserved))
         self.assertEqual(budget.execution_occupied, int(not expected.terminal))
         self.assertEqual(budget.quarantined, expected.quarantined)
         self.assertEqual(runtime.submit(request), receipt)
         self.assertEqual(runtime.run(*key), status)
+        settle.assert_called_once()
+        if expected.code == 'OK':
+            peer = HostedModelRuntime(path, app, host=host, content=content)
+            self.check_late_revocation(runtime, peer, content, profile, key, text)
         self.assertEqual(runtime.budget(), budget)
         self.assertEqual(content.writes, 3)
         self.assertEqual(len(calls), 1)
@@ -129,3 +151,23 @@ class ToolDeliveryTests(unittest.TestCase):
             self.assertEqual(route, '/v1/chat/completions')
             self.assertNotIn('tools', payload)
             self.assertNotIn('functions', payload)
+
+    def check_late_revocation(self, runtime, peer, content, profile, key, text):
+        read = content.read
+
+        def revoke_during_read(slot):
+            raw = read(slot)
+            if slot.role == 'response':
+                peer.revoke('revoke-during-read', profile)
+            return raw
+
+        # The request passed the first check. Recheck eligibility after content I/O.
+        with patch.object(content, 'read', side_effect=revoke_during_read):
+            self.denied('STALE', runtime.read_result, *key)
+        self.denied('STALE', runtime.read_result, *key)
+        self.assertEqual(runtime.read_result(*key, history=True), text)
+        # The same target under a new approval cannot reactivate the original result.
+        peer.approve('new-approval', profile, account='synthetic', service_revision='fixture',
+                     capability_contract=CONTRACT)
+        self.denied('STALE', runtime.read_result, *key)
+        self.assertEqual(runtime.read_result(*key, history=True), text)
