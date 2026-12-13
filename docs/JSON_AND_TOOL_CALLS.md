@@ -7,7 +7,7 @@
 | 程序选定输入，模型返回结构化建议 | 支持有限的非流式 JSON 对象。宿主还要校验业务字段和权限 |
 | 模型从一组工具中选择操作，宿主回传对应结果，模型继续回答 | 当前适配器没有这套协议。宿主接入和内容确认也不会增加工具能力 |
 
-[请求构造](../src/infra_model_runtime/protocol.py#L60-L82)在 Responses 中固定 `tools=[]`，在 Chat Completions 中不声明工具。[响应解释](../src/infra_model_runtime/protocol.py#L125-L193)分别判断远端是否终结、输出是否符合协议和用量是否已知。含工具名称的普通 JSON 仍是数据，不能据此执行操作。
+[请求构造](../src/infra_model_runtime/protocol.py#L81-L103)在 Responses 中固定 `tools=[]`，在 Chat Completions 中不声明工具。[响应解释](../src/infra_model_runtime/protocol.py#L146-L216)分别判断远端是否终结、输出是否符合协议和用量是否已知。含工具名称的普通 JSON 仍是数据，不能据此执行操作。
 
 ## 离线复核
 
@@ -96,7 +96,7 @@ for case, complete, code, text, expected_usage in cases:
         check(adapter, case, data, complete, code, text, expected_usage)
 ```
 
-2026-12-13 在运行源码 `d2612483272dc77a048835609dbd5ce30b760df4` 上复核。每个条件分别模拟两种协议的 HTTP 200。这段示例只验证响应分类，未执行工具或访问服务。
+2026-12-13 在基线 `d2612483272dc77a048835609dbd5ce30b760df4` 和本次整数解析修复后分别复核。每个条件分别模拟两种协议的 HTTP 200。这段示例只验证响应分类，未执行工具或访问服务。
 
 | 条件 | 远端状态与分类 | 业务输出与用量观察 |
 | --- | --- | --- |
@@ -125,7 +125,21 @@ for case, complete, code, text, expected_usage in cases:
 - 即使 Chat 消息上没有调用字段，仅把 `finish_reason` 改成 `tool_calls` 或 `function_call` 就会得到 `terminal / OUTPUT_INVALID`。改成 `null` 则是 `unknown / OUTCOME_UNKNOWN`。
 - Responses 在 `completed` 时，无论 `function_call` 排在消息前还是消息后，均拒绝业务输出。仅有合法消息时，外层 `incomplete` 表示已终结但输出不合格，`in_progress` 仍属未知。两者都可以完整捕获。
 
-[用量解析](../src/infra_model_runtime/protocol.py#L89-L122)与输出分类分开。检查用量标签时也检查每个值及其类型，防止互换输入输出或把未知补零。分类函数返回 `OK` 只说明该层输出合格，不能由此推断结算、可读性或实际采用。示例在 Python 优化模式下也会显式报告偏差。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
+[用量解析](../src/infra_model_runtime/protocol.py#L110-L143)与输出分类分开。检查用量标签时也检查每个值及其类型，防止互换输入输出或把未知补零。分类函数返回 `OK` 只说明该层输出合格，不能由此推断结算、可读性或实际采用。示例在 Python 优化模式下也会显式报告偏差。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
+
+### 跨进程重放时的整数边界
+
+同一响应在结算和重开数据库时都会被解析。旧版直接使用 Python 进程的十进制整数转换上限。响应正文中一个 641 位整数就可能在写入进程中通过，在上限为 640 的读取进程中被拒绝。反过来，放宽上限也可能让先前拒绝的整数通过解析。两种变化都可能令[历史核对](../src/infra_model_runtime/model.py#L242-L247)误报 `INTEGRITY_FAILURE`，阻止重开原库。
+
+[当前解析器](../src/infra_model_runtime/protocol.py#L15-L68)对两种协议都按单个整数最多 4300 位处理，负号不计入位数，不修改进程设置。位置不同，超限的后果也不同。
+
+| 输入位置 | 条件 | 结果 |
+| --- | --- | --- |
+| 外层回包的额外字段 | 4301 位整数 | 整个回包无法解释，远端状态未知，用量缺失 |
+| 已确认终结的回包内，JSON 正文的字段 | 4301 位整数 | `OUTPUT_INVALID`，保留外层用量和终结事实 |
+| 外层 `usage.total_tokens` | 4300 位整数 | JSON 可解析，但数值超过用量字段范围，R2 报 `USAGE_CONTRACT_VIOLATION`，保留有效的输出用量下界 |
+
+[跨进程回归](../tests/test_r2_json_replay.py)用不同上限重开同一临时库，检查原文、分类、预算、占槽、隔离及重放不补发。旧版自定义上限的兼容条件见 [R2 合同](R2_CONTRACT.md#响应整数与历史兼容)。
 
 ## 从分类结果到应用读取
 
