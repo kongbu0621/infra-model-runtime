@@ -269,10 +269,13 @@ class HostedModelRuntime(ModelRuntime):
     def _content_needed(self, db, namespace, request_id, operation):
         if operation == 'settle':
             return True
-        call = self._readable_call(db, namespace, request_id)
-        # Only automatic preparation ends when the original request is no
-        # longer queued. An explicit historical copy has its own read grant.
-        return operation != 'prepare' or not (call['cancelled'] or call['issued'])
+        call = self._store._call(db, namespace, request_id)
+        # A peer may already have issued the request. End preparation before
+        # checking copy permission so the caller can reconcile that capture.
+        if operation == 'prepare' and (call['issued'] or call['cancelled']):
+            return False
+        self._check_history_read(db, call)
+        return True
 
     def _content(self, namespace, request_id, role, *, operation):
         """Return the confirmed key and bytes, or None if preparation stopped."""
@@ -334,17 +337,25 @@ class HostedModelRuntime(ModelRuntime):
                 self._readable_call(db, namespace, request_id)
         return key, found
 
-    def run(self, namespace, request_id):
+    def _prepare_run(self, namespace, request_id):
         identifier(namespace); identifier(request_id)
-        with self._store._transaction(('run-state', namespace, request_id), readonly=True) as db:
-            call = self._store._call(db, namespace, request_id)
+        s = self._store
+        with s._transaction(('run-state', namespace, request_id), readonly=True) as db:
+            call = s._call(db, namespace, request_id)
         if call['issued']:
-            return self.recover(namespace, request_id)
+            return call, None
         if not call['cancelled']:
             for role in ('input', 'wire'):
                 if self._content(namespace, request_id, role, operation='prepare') is None:
                     break
-        return super().run(namespace, request_id)
+        # External I/O releases the host lock. Decide between recovery and
+        # dispatch in one fresh snapshot, including after the last readback.
+        with s._transaction(('snapshot', namespace, request_id), readonly=True) as db:
+            call = s._call(db, namespace, request_id)
+            if call['issued']:
+                return call, None
+            self._check_history_read(db, call)
+            return call, s._job(db, namespace, request_id)
 
     def recover(self, namespace, request_id):
         # Recovery is accounting/persistence, so revoked business read access

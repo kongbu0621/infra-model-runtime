@@ -437,10 +437,13 @@ class ModelRuntime:
             s._save_payload(db, ns, rid, 'wire', wire)
             return receipt
 
-    def _readable_call(self, db, namespace, request_id):
+    def _check_history_read(self, db, call):
         s = self._store
-        call = s._call(db, namespace, request_id)
         s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+
+    def _readable_call(self, db, namespace, request_id):
+        call = self._store._call(db, namespace, request_id)
+        self._check_history_read(db, call)
         return call
 
     def _snapshot(self, namespace, request_id):
@@ -459,9 +462,12 @@ class ModelRuntime:
             None if result is None else result['remote_state'], None if result is None else result['code'],
             None if result is None else result['usage']['status'], job['profile']['model'])
 
+    def _prepare_run(self, namespace, request_id):
+        return self._snapshot(namespace, request_id)
+
     def run(self, namespace, request_id):
         """Issue once after preflight. A restarted/repeated run only reconciles capture."""
-        call, job = self._snapshot(namespace, request_id)
+        call, job = self._prepare_run(namespace, request_id)
         if call['issued']:
             return self.recover(namespace, request_id)
         if call['cancelled']:

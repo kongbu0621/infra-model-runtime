@@ -369,3 +369,57 @@ class ContentGrantTests(ReplayStore):
                 self.assertEqual(runtime.budget().issued_calls, 1)
                 with closing(sqlite3.connect(self.path)) as db:
                     self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))
+
+    def test_interrupted_peer_capture_is_settled_before_denied_status(self):
+        for role in ('input', 'wire'):
+            for phase in ('lookup', 'readback'):
+                with self.subTest(role=role, phase=phase):
+                    runtime = self.setup_store(True)
+                    peer = self.reopen()
+                    job = 'example', 'job'
+                    read, put = self.port.read, self.port.put_if_absent
+                    interrupted = []
+
+                    def pause_response(slot, raw):
+                        if slot.role == 'response':
+                            raise OSError('response storage interrupted')
+                        put(slot, raw)
+
+                    def lookup(slot):
+                        data = read(slot)
+                        if (not interrupted and slot.role == role and
+                                (data is None) == (phase == 'lookup')):
+                            # While the first instance is outside its transaction,
+                            # another instance dispatches and captures the response.
+                            with patch.object(self.port, 'read', side_effect=read), \
+                                    patch.object(self.port, 'put_if_absent', side_effect=pause_response), \
+                                    self.assertRaisesRegex(OSError, 'response storage interrupted'):
+                                peer.run(*job)
+                            interrupted.append(slot)
+                            self.change_read(peer, False)
+                        return data
+
+                    with patch.object(self.port, 'read', side_effect=lookup), \
+                            patch.object(transport, 'invoke', return_value=(self.meta, response())) as send:
+                        with self.assertRaisesRegex(RuntimeFailure, 'DENIED'):
+                            runtime.run(*job)
+                        self.assertEqual(len(interrupted), 1)
+                        # Check before calling run/recover again: a second run
+                        # would conceal a missed settlement in the first one.
+                        budget = peer.budget()
+                        self.assertEqual((budget.issued_calls, budget.output_used, budget.output_reserved,
+                                          budget.execution_occupied), (1, 2, 0, 0))
+                        with closing(sqlite3.connect(self.path)) as db:
+                            self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))
+                        self.assertEqual(self.port.writes, 3)
+                        with self.assertRaisesRegex(RuntimeFailure, 'DENIED'):
+                            peer.read_payload(*job, 'response')
+                        with self.assertRaisesRegex(RuntimeFailure, 'DENIED'):
+                            peer.read_result(*job, history=True)
+                        self.change_read(peer, True)
+                        reopened = self.reopen()
+                        self.assertEqual(reopened.run(*job).code, 'OK')
+                        self.assertEqual(reopened.budget(), budget)
+                        self.assertEqual(reopened.read_result(*job), '{"ok":true}')
+                        self.assertEqual(send.call_count, 1)
+                        self.assertEqual(self.port.writes, 3)
