@@ -14,7 +14,7 @@ import secrets
 from . import configuration
 from .content import ContentKey
 from .contracts import Budget, RuntimeFailure, Request, encode, fingerprint, identifier, integer, require, restore
-from .model import ModelRuntime, ModelStatus, _ModelStore, _core, _observed
+from .model import ModelRuntime, ModelStatus, _ModelStore, _core
 from .ports import ApplicationPort, LocalTransaction
 from .runtime import Runtime
 
@@ -223,8 +223,9 @@ class HostedModelRuntime(ModelRuntime):
     is damage, never a reason to recreate it from staging or send another POST.
     Existing R2 stores must not be opened through this class (or vice versa).
     """
-    def __init__(self, path, application, *, host, content, closed_history=None):
+    def __init__(self, path, application, *, host, content, closed_history=None, legacy_integer_limits=None):
         store = self._new_store(path, application, host, content, closed_history)
+        store._bind_legacy(legacy_integer_limits)
         with store._transaction(('open',), readonly=True) as db:
             store._store_id = store._metadata(db)['store_id']
         self._store = store
@@ -347,7 +348,7 @@ class HostedModelRuntime(ModelRuntime):
         result = None
         if job['capture'] is not None:
             raw = ModelRuntime.read_payload(self, namespace, request_id, 'response')
-            result, _ = _observed(job, raw, restore(Request, call['request']))
+            result, _ = self._store._observed(job, raw, restore(Request, call['request']))
         return ModelStatus(self._store._state(call), job['capture'] is not None,
             None if result is None else result['capture_complete'], None if result is None else result['send_state'],
             None if result is None else result['remote_state'], None if result is None else result['code'],

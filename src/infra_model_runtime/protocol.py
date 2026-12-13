@@ -3,6 +3,7 @@
 A structurally terminal provider response and valid business output are separate.
 No HTTP error, truncated capture or transport timeout proves remote termination.
 """
+from decimal import Decimal
 import json
 import sys
 from . import configuration as config
@@ -34,7 +35,23 @@ def _parse_integer(token):
     return -value if token.startswith('-') else value
 
 
+def _legacy_parser(limit):
+    def parse(token):
+        size = len(token.removeprefix('-'))
+        if limit and size > limit:
+            raise ValueError('legacy JSON integer digit limit')
+        # Only classification uses this parser. No integer field consumed by
+        # the adapter can accept thousands of digits. Preserve the exact value
+        # without expanding an unbounded decimal string into a Python int.
+        return Decimal(token) if size > MAX_INTEGER_DIGITS else _parse_integer(token)
+    return parse
+
+
 def json_value(raw, maximum=MAX_RESPONSE):
+    return _json_value(raw, maximum, _parse_integer)
+
+
+def _json_value(raw, maximum, parse_int):
     if type(raw) is not bytes or len(raw) > maximum:
         raise ValueError('capture limit')
     def pairs(items):
@@ -47,7 +64,7 @@ def json_value(raw, maximum=MAX_RESPONSE):
     def constant(_):
         raise ValueError('nonfinite')
     value = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs,
-                       parse_constant=constant, parse_int=_parse_integer)
+                       parse_constant=constant, parse_int=parse_int)
     pending, count = [(value, 0)], 0
     while pending:
         item, depth = pending.pop()
@@ -145,6 +162,10 @@ def usage(value, adapter):
 
 def interpret(adapter, http_status, raw, complete, sent='maybe_sent'):
     """Return bounded JSON metadata; exact raw response is retained separately in the local store."""
+    return _interpret(adapter, http_status, raw, complete, sent, _parse_integer)
+
+
+def _interpret(adapter, http_status, raw, complete, sent, parse_int):
     result = dict(send_state=sent, remote_state='unknown', capture_complete=complete,
                   code='OUTCOME_UNKNOWN', response_id=None, reported_model=None,
                   output_text=None, usage=usage(None, adapter), finish_reason=None)
@@ -152,7 +173,7 @@ def interpret(adapter, http_status, raw, complete, sent='maybe_sent'):
         result['code'] = {401:'AUTH_REJECTED',403:'AUTH_REJECTED',429:'RATE_LIMITED'}.get(http_status, 'OUTCOME_UNKNOWN')
         return result
     try:
-        value = json_value(raw)
+        value = _json_value(raw, MAX_RESPONSE, parse_int)
         if type(value) is not dict:
             return result
         # Usage is an independent observation of this original HTTP response.
@@ -206,7 +227,7 @@ def interpret(adapter, http_status, raw, complete, sent='maybe_sent'):
         result['code'] = 'OUTPUT_INVALID'
         if good:
             text = ''.join(output)
-            obj = json_value(text.encode('utf-8'), MAX_OUTPUT)
+            obj = _json_value(text.encode('utf-8'), MAX_OUTPUT, parse_int)
             if type(obj) is dict:
                 result['output_text'], result['code'] = text, 'OK'
     except (ValueError, KeyError, TypeError, UnicodeError, RecursionError, InputError):

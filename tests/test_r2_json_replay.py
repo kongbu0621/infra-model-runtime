@@ -1,5 +1,8 @@
 """An interpreter setting must not change a saved model response or its accounting."""
+from contextlib import closing
+from dataclasses import replace
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -9,9 +12,11 @@ import unittest
 from unittest.mock import patch
 
 import infra_model_runtime
-from infra_model_runtime import Generation, ModelRuntime, protocol, transport
+from infra_model_runtime import Generation, HostedModelRuntime, ModelRuntime, RuntimeFailure, protocol, transport
 from infra_model_runtime._boundary import encoded
 from r2_fixtures import CONTRACT, configuration, response
+from test_r2_control_recovery import AccountingApp
+from test_r3_hosted import Content, Host
 
 
 def snapshot(runtime):
@@ -89,3 +94,98 @@ class IntegerReplayTests(unittest.TestCase):
                             [sys.executable, '-IB', '-X', f'int_max_str_digits={limit}', '-c', child,
                              root, tests, str(path)], cwd=tmp, timeout=15)
                         self.assertEqual(json.loads(data), [limit, value])
+
+
+class LegacyIntegerReplayTests(unittest.TestCase):
+    meta = dict(status=200, complete=True, sent='response_received')
+
+    def setup_store(self, hosted):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'runtime.db'
+        self.host = Host()
+        self.port = Content(self.host)
+        self.app = AccountingApp()
+        self.kw = {}
+        self.kind = ModelRuntime
+        if hosted:
+            with closing(sqlite3.connect(self.path)) as db:
+                db.execute('CREATE TABLE materials (text TEXT)')
+            self.path.chmod(0o600)
+            self.kw = dict(host=self.host, content=self.port)
+            self.kind = HostedModelRuntime
+            runtime = self.kind.attach(self.path, encoded(configuration()), self.app, **self.kw)
+        else:
+            runtime = self.kind.create(self.path, encoded(configuration()), self.app)
+        runtime.approve('approval', 'openai', account='synthetic', service_revision='fixture',
+                        capability_contract=CONTRACT)
+        self.job = Generation('example', 'job', 'answer', 'source', ('openai',), 32,
+                              time.time_ns() // 1000000 + 60000)
+        runtime.submit(self.job)
+        return runtime
+
+    def reopen(self, limits=None):
+        return self.kind(self.path, self.app, legacy_integer_limits=limits, **self.kw)
+
+    def test_original_response_only_and_no_repeat_settlement(self):
+        for hosted in (False, True):
+            for limit, size, old, new in ((640, 641, 'OUTPUT_INVALID', 'OK'),
+                                         (10000, 4301, 'OK', 'OUTPUT_INVALID')):
+                with self.subTest(hosted=hosted, limit=limit):
+                    runtime = self.setup_store(hosted)
+                    text = '{"n":-' + '9' * size + '}'
+                    raw = response(text=text)
+                    # Simulate a store written before the fixed 4300-digit rule.
+                    with patch.object(protocol, 'MAX_INTEGER_DIGITS', limit), \
+                            patch.object(transport, 'invoke', return_value=(self.meta, raw)):
+                        state = runtime.run('example', 'job')
+                        key = runtime.copy_payload('example', 'job', 'response', self.port)
+                        budget = runtime.budget()
+                    self.assertEqual(state.code, old)
+                    before = self.path.read_bytes()
+                    for wrong in (None, {key: 4300}, {replace(key, store_id='other'): limit},
+                                  {replace(key, request_id='other'): limit}, {replace(key, length=1): limit},
+                                  {replace(key, sha256='0' * 64): limit}):
+                        with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
+                            self.reopen(wrong)
+                    self.assertEqual(self.path.read_bytes(), before)
+                    limits = {key: limit}
+                    recovered = self.reopen(limits)
+                    limits.clear()
+                    with patch.object(transport, 'invoke', side_effect=AssertionError('resent')) as send:
+                        self.assertEqual(recovered.recover('example', 'job'), state)
+                        self.assertEqual(recovered.run('example', 'job'), state)
+                        self.assertEqual(recovered.budget(), budget)
+                        self.assertEqual(recovered.read_payload('example', 'job', 'response'), raw)
+                        if old == 'OK':
+                            self.assertEqual(recovered.read_result('example', 'job'), text)
+                        else:
+                            with self.assertRaisesRegex(RuntimeFailure, 'UNAVAILABLE'):
+                                recovered.read_result('example', 'job', history=True)
+                        send.assert_not_called()
+                    with closing(sqlite3.connect(self.path)) as db:
+                        self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))
+                    recovered.submit(replace(self.job, request_id='next'))
+                    with patch.object(transport, 'invoke', return_value=(self.meta, raw)):
+                        self.assertEqual(recovered.run('example', 'next').code, new)
+                    self.assertEqual(self.reopen({key: limit}).status('example', 'job'), state)
+
+    def test_no_override_for_first_settlement_or_invalid_binding(self):
+        runtime = self.setup_store(False)
+        raw = response(extra='TOKEN').replace(b'"TOKEN"', b'9' * 641)
+        def stop(phase):
+            if phase == 'after_capture':
+                raise KeyboardInterrupt
+        with patch.object(runtime._store, '_checkpoint', side_effect=stop), \
+                patch.object(transport, 'invoke', return_value=(self.meta, raw)), self.assertRaises(KeyboardInterrupt):
+            runtime.run('example', 'job')
+        key = runtime.copy_payload('example', 'job', 'response', self.port)
+        for invalid in ([], {key: False}, {key: 639}, {key: -1}, {key: 2**31}, {key: 640.0},
+                        {replace(key, length=True): 640}, {replace(key, role='wire'): 640},
+                        {replace(key, version='other'): 640}, {key: 640, replace(key, length=1): 640}):
+            with self.assertRaisesRegex(RuntimeFailure, 'INVALID_INPUT'):
+                self.reopen(invalid)
+        with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
+            self.reopen({key: 640})
+        with patch.object(transport, 'invoke', side_effect=AssertionError('resent')):
+            self.assertEqual(self.reopen().recover('example', 'job').code, 'OK')

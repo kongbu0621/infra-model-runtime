@@ -1,11 +1,12 @@
 """Serial model runner over the shared transaction engine; never retries a POST."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import hmac
 import json
 import secrets
 import sqlite3
 import time
+from types import MappingProxyType
 from . import configuration, credentials, protocol, transport
 from ._boundary import encoded, field
 from .contracts import (Config, Profile, Request, Receipt, WireObservation, RuntimeFailure,
@@ -68,7 +69,7 @@ def _tag(key, value):
     return hmac.new(bytes.fromhex(key), b'null' if value is None else b'secret:'+value.encode('ascii'), 'sha256').hexdigest()
 
 
-def _classified(job, raw):
+def _classified(job, raw, legacy_limit):
     meta = job['capture']
     require(type(meta) is dict and set(meta) == {'status', 'complete', 'sent'}, 'INTEGRITY_FAILURE')
     require(type(meta['complete']) is bool and meta['sent'] in ('not_sent', 'maybe_sent', 'response_received'), 'INTEGRITY_FAILURE')
@@ -76,30 +77,60 @@ def _classified(job, raw):
         integer(meta['status'], 100, 999)
     else:
         require(meta['status'] is None and not meta['complete'] and raw == b'', 'INTEGRITY_FAILURE')
-    result = protocol.interpret(job['profile']['adapter'], meta['status'], raw, meta['complete'], meta['sent'])
+    args = job['profile']['adapter'], meta['status'], raw, meta['complete'], meta['sent']
+    if legacy_limit is None:
+        result = protocol.interpret(*args)
+    else:
+        result = protocol._interpret(*args, protocol._legacy_parser(legacy_limit))
     if meta['sent'] == 'not_sent':
         result.update(remote_state='not_started', code='PROVIDER_ERROR')
     return result
 
 
-def _observed(job, raw, request):
-    result = _classified(job, raw)
-    usage = result['usage']
-    never_sent = result['send_state'] == 'not_sent'
-    terminal = result['remote_state'] in ('terminal', 'not_started')
-    anomaly = usage['status'] == 'invalid' or (usage['output_tokens'] or 0) > request.output_limit
-    good = terminal and result['code'] == 'OK' and not anomaly
-    observation = WireObservation(1, terminal, 'ok' if good else 'error' if terminal else 'unknown',
-        result['output_text'] if good else None, 0 if never_sent else usage['output_tokens'],
-        terminal and (never_sent or usage['status'] == 'known'), anomaly)
-    if anomaly:
-        result['code'] = 'USAGE_CONTRACT_VIOLATION'
-    return result, observation
-
-
 class _ModelStore(Runtime):
     _schema = 'r2.store.v1'
     _json_limit = 8 * 1024 * 1024
+    _legacy = MappingProxyType({})  # create/attach never take overrides
+
+    def __init__(self, path, application=None, *, legacy_integer_limits=None):
+        self._bind_legacy(legacy_integer_limits)
+        super().__init__(path, application)
+
+    def _bind_legacy(self, limits):
+        if limits is None:
+            return
+        require(type(limits) is dict and len(limits) <= 256)
+        bound = {}
+        for key, limit in limits.items():
+            require(type(key) is ContentKey)
+            identifier(key.store_id)
+            identifier(key.namespace)
+            identifier(key.request_id)
+            require(type(key.role) is str and key.role == 'response')
+            require(type(key.version) is str and key.version == 'r2.content-key.v1')
+            configuration.sha256(key.sha256)
+            integer(key.length, 0, protocol.MAX_RESPONSE)
+            integer(limit, 0, 2**31 - 1)
+            require(limit == 0 or limit >= 640)
+            identity = key.namespace, key.request_id
+            require(identity not in bound)
+            bound[identity] = (replace(key), limit)
+        self._legacy = MappingProxyType(bound)
+
+    def _observed(self, job, raw, request):
+        legacy = self._legacy.get((request.namespace, request.request_id))
+        result = _classified(job, raw, None if legacy is None else legacy[1])
+        usage = result['usage']
+        never_sent = result['send_state'] == 'not_sent'
+        terminal = result['remote_state'] in ('terminal', 'not_started')
+        anomaly = usage['status'] == 'invalid' or (usage['output_tokens'] or 0) > request.output_limit
+        good = terminal and result['code'] == 'OK' and not anomaly
+        observation = WireObservation(1, terminal, 'ok' if good else 'error' if terminal else 'unknown',
+            result['output_text'] if good else None, 0 if never_sent else usage['output_tokens'],
+            terminal and (never_sent or usage['status'] == 'known'), anomaly)
+        if anomaly:
+            result['code'] = 'USAGE_CONTRACT_VIOLATION'
+        return result, observation
 
     def _payload_capacity_used(self, db):
         return sum(len(c['request']['input_text'].encode('utf-8')) +
@@ -215,6 +246,7 @@ class _ModelStore(Runtime):
             calls = self._calls(db)
             keys = {(c['request']['namespace'], c['request']['request_id']) for c in calls}
             require(keys == set(db.execute('SELECT namespace,request_id FROM rt_model_jobs')), 'INTEGRITY_FAILURE')
+            require(self._legacy.keys() <= keys, 'INTEGRITY_FAILURE')
             expected_payloads = set()
             for call in calls:
                 r = restore(Request, call['request']);ns, rid = r.namespace, r.request_id
@@ -242,11 +274,16 @@ class _ModelStore(Runtime):
                 if job['capture'] is not None:
                     expected_payloads.add((ns, rid, 'response'))
                     raw = self._payload(db, ns, rid, 'response')
-                    _, observed = _observed(job, raw, r)
+                    legacy = self._legacy.get((ns, rid))
+                    if legacy is not None:
+                        # A supplied binding cannot authorize a first settlement.
+                        expected = ContentKey(meta['store_id'], ns, rid, 'response', hashlib.sha256(raw).hexdigest(), len(raw))
+                        require(call['observations'] and legacy[0] == expected, 'INTEGRITY_FAILURE')
+                    _, observed = self._observed(job, raw, r)
                     if call['observations']:
                         require(set(call['observations']) == {'1'} and encode(call['observations']['1']['observation']) == encode(asdict(observed)), 'INTEGRITY_FAILURE')
                 else:
-                    require(not call['observations'], 'INTEGRITY_FAILURE')
+                    require(not call['observations'] and (ns, rid) not in self._legacy, 'INTEGRITY_FAILURE')
             require(expected_payloads == set(db.execute('SELECT namespace,request_id,role FROM rt_model_payloads')), 'INTEGRITY_FAILURE')
             copies = db.execute('SELECT namespace,request_id,role,body,digest FROM rt_model_copies LIMIT 769').fetchall()
             require(len(copies) <= 768, 'INTEGRITY_FAILURE')
@@ -274,8 +311,9 @@ class ModelRuntime:
         """Return canonical configuration bytes without I/O or granting approval."""
         return encoded(configuration.parse(configuration_bytes))
 
-    def __init__(self, path, application=None):
-        self._store = _ModelStore(path, application)
+    def __init__(self, path, application=None, *, legacy_integer_limits=None):
+        """Reopen with optional archived response ContentKey -> original Python digit limit."""
+        self._store = _ModelStore(path, application, legacy_integer_limits=legacy_integer_limits)
 
     @classmethod
     def create(cls, path, configuration_bytes, application=None):
@@ -392,7 +430,7 @@ class ModelRuntime:
         call, job = self._snapshot(namespace, request_id)
         result = None
         if job['capture'] is not None:
-            result, _ = _observed(job, self.read_payload(namespace, request_id, 'response'), restore(Request, call['request']))
+            result, _ = self._store._observed(job, self.read_payload(namespace, request_id, 'response'), restore(Request, call['request']))
         return ModelStatus(self._store._state(call), job['capture'] is not None,
             None if result is None else result['capture_complete'], None if result is None else result['send_state'],
             None if result is None else result['remote_state'], None if result is None else result['code'],
@@ -456,7 +494,7 @@ class ModelRuntime:
         with s._transaction(('recover', namespace, request_id)) as db:
             call = s._call(db, namespace, request_id);job = s._job(db, namespace, request_id)
             if job['capture'] is not None:
-                _, observation = _observed(job, s._payload(db, namespace, request_id, 'response'), restore(Request, call['request']))
+                _, observation = s._observed(job, s._payload(db, namespace, request_id, 'response'), restore(Request, call['request']))
                 s._observe(db, namespace, request_id, observation)
                 s._checkpoint('before_settlement_commit')
         return self.status(namespace, request_id)

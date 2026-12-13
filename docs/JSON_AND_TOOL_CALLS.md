@@ -7,7 +7,7 @@
 | 程序选定输入，模型返回结构化建议 | 支持有限的非流式 JSON 对象。宿主还要校验业务字段和权限 |
 | 模型从一组工具中选择操作，宿主回传对应结果，模型继续回答 | 当前适配器没有这套协议。宿主接入和内容确认也不会增加工具能力 |
 
-[请求构造](../src/infra_model_runtime/protocol.py#L81-L103)在 Responses 中固定 `tools=[]`，在 Chat Completions 中不声明工具。[响应解释](../src/infra_model_runtime/protocol.py#L146-L216)分别判断远端是否终结、输出是否符合协议和用量是否已知。含工具名称的普通 JSON 仍是数据，不能据此执行操作。
+[请求构造](../src/infra_model_runtime/protocol.py#L98-L120)在 Responses 中固定 `tools=[]`，在 Chat Completions 中不声明工具。[响应解释](../src/infra_model_runtime/protocol.py#L163-L237)分别判断远端是否终结、输出是否符合协议和用量是否已知。含工具名称的普通 JSON 仍是数据，不能据此执行操作。
 
 ## 离线复核
 
@@ -125,13 +125,13 @@ for case, complete, code, text, expected_usage in cases:
 - 即使 Chat 消息上没有调用字段，仅把 `finish_reason` 改成 `tool_calls` 或 `function_call` 就会得到 `terminal / OUTPUT_INVALID`。改成 `null` 则是 `unknown / OUTCOME_UNKNOWN`。
 - Responses 在 `completed` 时，无论 `function_call` 排在消息前还是消息后，均拒绝业务输出。仅有合法消息时，外层 `incomplete` 表示已终结但输出不合格，`in_progress` 仍属未知。两者都可以完整捕获。
 
-[用量解析](../src/infra_model_runtime/protocol.py#L110-L143)与输出分类分开。检查用量标签时也检查每个值及其类型，防止互换输入输出或把未知补零。分类函数返回 `OK` 只说明该层输出合格，不能由此推断结算、可读性或实际采用。示例在 Python 优化模式下也会显式报告偏差。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
+[用量解析](../src/infra_model_runtime/protocol.py#L127-L160)与输出分类分开。检查用量标签时也检查每个值及其类型，防止互换输入输出或把未知补零。分类函数返回 `OK` 只说明该层输出合格，不能由此推断结算、可读性或实际采用。示例在 Python 优化模式下也会显式报告偏差。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
 
 ### 跨进程重放时的整数边界
 
-同一响应在结算和重开数据库时都会被解析。旧版直接使用 Python 进程的十进制整数转换上限。响应正文中一个 641 位整数就可能在写入进程中通过，在上限为 640 的读取进程中被拒绝。反过来，放宽上限也可能让先前拒绝的整数通过解析。两种变化都可能令[历史核对](../src/infra_model_runtime/model.py#L242-L247)误报 `INTEGRITY_FAILURE`，阻止重开原库。
+同一响应在结算和重开数据库时都会被解析。旧版直接使用 Python 进程的十进制整数转换上限。响应正文中一个 641 位整数就可能在写入进程中通过，在上限为 640 的读取进程中被拒绝。反过来，放宽上限也可能让先前拒绝的整数通过解析。两种变化都可能令[历史核对](../src/infra_model_runtime/model.py#L274-L286)误报 `INTEGRITY_FAILURE`，阻止重开原库。
 
-[当前解析器](../src/infra_model_runtime/protocol.py#L15-L68)对两种协议都按单个整数最多 4300 位处理，负号不计入位数，不修改进程设置。位置不同，超限的后果也不同。
+[当前解析器](../src/infra_model_runtime/protocol.py#L16-L85)对两种协议默认都按单个整数最多 4300 位处理，负号不计入位数，不修改进程设置。位置不同，超限的后果也不同。
 
 | 输入位置 | 条件 | 结果 |
 | --- | --- | --- |
@@ -139,11 +139,11 @@ for case, complete, code, text, expected_usage in cases:
 | 已确认终结的回包内，JSON 正文的字段 | 4301 位整数 | `OUTPUT_INVALID`，保留外层用量和终结事实 |
 | 外层 `usage.total_tokens` | 4300 位整数 | JSON 可解析，但数值超过用量字段范围，R2 报 `USAGE_CONTRACT_VIOLATION`，保留有效的输出用量下界 |
 
-[跨进程回归](../tests/test_r2_json_replay.py)用不同上限重开同一临时库，检查原文、分类、预算、占槽、隔离及重放不补发。旧版自定义上限的兼容条件见 [R2 合同](R2_CONTRACT.md#响应整数与历史兼容)。
+[跨进程回归](../tests/test_r2_json_replay.py)用不同上限重开同一临时库，检查原文、分类、预算、占槽、隔离及重放不补发。旧版按自定义上限结算的记录可以在重开时逐条指定原响应身份与原上限。已捕获但未结算的回包和新请求始终使用 4300 位规则。具体条件见 [R2 合同](R2_CONTRACT.md#响应整数与历史兼容)。
 
 ## 从分类结果到应用读取
 
-上段代码只调用 `protocol.interpret`。R2 在[应用原请求限额](../src/infra_model_runtime/model.py#L85-L97)后才确定调用结果，另按[用量观察](../src/infra_model_runtime/runtime.py#L465-L475)更新预留。消费方应通过 `ModelRuntime.status`、`read_result` 和 `budget` 分别核对。
+上段代码只调用 `protocol.interpret`。R2 在[应用原请求限额](../src/infra_model_runtime/model.py#L120-L133)后才确定调用结果，另按[用量观察](../src/infra_model_runtime/runtime.py#L465-L475)更新预留。消费方应通过 `ModelRuntime.status`、`read_result` 和 `budget` 分别核对。
 
 下表记录 R2 已完成本次本地结算后的观察。未终结的调用仍可能需要继续核对。用[串行测试夹具](../tests/test_r2_model.py#L16-L54)分别选择两种适配器，每个场景从空库开始，`output_limit=32`，用传输替身返回相应响应。已用与预留按输出 token 计，不能直接折算货币。两种适配器结果一致。
 
@@ -171,7 +171,7 @@ for case, complete, code, text, expected_usage in cases:
 | mixed_bad_total | `USAGE_CONTRACT_VIOLATION` | true | 2 / 30 | 释放，隔离新发放 |
 | mixed_no_id_bad_total | `USAGE_CONTRACT_VIOLATION` | false | 2 / 30 | 占用，隔离新发放 |
 
-**用量异常不能证明远端已终结。** 最后两行的状态码、已用、预留和隔离都相同，执行槽却不同。缺少响应 ID 时，即使回包带有完成标记，仍需按原请求核对。R2 [优先报告用量异常](../src/infra_model_runtime/model.py#L85-L97)，同时保留已报告的输出用量下界。检查 `status(namespace, request_id)` 返回的 `call.terminal`、`remote_state`、`usage_status` 和 `budget()` 返回的 `execution_occupied`、`quarantined`。
+**用量异常不能证明远端已终结。** 最后两行的状态码、已用、预留和隔离都相同，执行槽却不同。缺少响应 ID 时，即使回包带有完成标记，仍需按原请求核对。R2 [优先报告用量异常](../src/infra_model_runtime/model.py#L120-L133)，同时保留已报告的输出用量下界。检查 `status(namespace, request_id)` 返回的 `call.terminal`、`remote_state`、`usage_status` 和 `budget()` 返回的 `execution_occupied`、`quarantined`。
 
 在[双异常回归](../tests/test_r2_model.py#L132-L174)中，重开后重放原请求不会再次发送。另一个请求可以登记，但在[发放检查](../src/infra_model_runtime/runtime.py#L399-L415)中先遇到 `QUARANTINED`。不能据此推断槽位空闲。
 
@@ -179,9 +179,9 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 进程中断后先核对原调用
 
-[`status`](../src/infra_model_runtime/model.py#L391-L399) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
+[`status`](../src/infra_model_runtime/model.py#L429-L437) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
 
-以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L441-L462)，再核对 `call`、读回和预算。
+以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L479-L500)，再核对 `call`、读回和预算。
 
 | 中断位置 | 新进程恢复前 | 本地恢复后 |
 | --- | --- | --- |
@@ -192,13 +192,13 @@ for case, complete, code, text, expected_usage in cases:
 
 ## R3 内容确认与业务读取
 
-[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L334-L343)。
+[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L335-L344)。
 
-**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L345-L354) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
+**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L346-L355) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
 
 **重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L102-L137)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
 
-**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L356-L364) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
+**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L357-L365) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
 
 | 响应条件 | 恢复后的状态码 | `usage_status` | `call.usage_final` | 已用 / 仍预留 |
 | --- | --- | --- | --- | --- |
