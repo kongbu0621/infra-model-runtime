@@ -1,11 +1,12 @@
 """Serial model runner over the shared transaction engine; never retries a POST."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import hmac
 import json
 import secrets
 import sqlite3
 import time
+from types import MappingProxyType
 from . import configuration, credentials, protocol, transport
 from ._boundary import encoded, field
 from .contracts import (Config, Profile, Request, Receipt, WireObservation, RuntimeFailure,
@@ -68,7 +69,7 @@ def _tag(key, value):
     return hmac.new(bytes.fromhex(key), b'null' if value is None else b'secret:'+value.encode('ascii'), 'sha256').hexdigest()
 
 
-def _classified(job, raw):
+def _classified(job, raw, legacy_limit):
     meta = job['capture']
     require(type(meta) is dict and set(meta) == {'status', 'complete', 'sent'}, 'INTEGRITY_FAILURE')
     require(type(meta['complete']) is bool and meta['sent'] in ('not_sent', 'maybe_sent', 'response_received'), 'INTEGRITY_FAILURE')
@@ -76,30 +77,60 @@ def _classified(job, raw):
         integer(meta['status'], 100, 999)
     else:
         require(meta['status'] is None and not meta['complete'] and raw == b'', 'INTEGRITY_FAILURE')
-    result = protocol.interpret(job['profile']['adapter'], meta['status'], raw, meta['complete'], meta['sent'])
+    args = job['profile']['adapter'], meta['status'], raw, meta['complete'], meta['sent']
+    if legacy_limit is None:
+        result = protocol.interpret(*args)
+    else:
+        result = protocol._interpret(*args, protocol._legacy_parser(legacy_limit))
     if meta['sent'] == 'not_sent':
         result.update(remote_state='not_started', code='PROVIDER_ERROR')
     return result
 
 
-def _observed(job, raw, request):
-    result = _classified(job, raw)
-    usage = result['usage']
-    never_sent = result['send_state'] == 'not_sent'
-    terminal = result['remote_state'] in ('terminal', 'not_started')
-    anomaly = usage['status'] == 'invalid' or (usage['output_tokens'] or 0) > request.output_limit
-    good = terminal and result['code'] == 'OK' and not anomaly
-    observation = WireObservation(1, terminal, 'ok' if good else 'error' if terminal else 'unknown',
-        result['output_text'] if good else None, 0 if never_sent else usage['output_tokens'],
-        terminal and (never_sent or usage['status'] == 'known'), anomaly)
-    if anomaly:
-        result['code'] = 'USAGE_CONTRACT_VIOLATION'
-    return result, observation
-
-
 class _ModelStore(Runtime):
     _schema = 'r2.store.v1'
     _json_limit = 8 * 1024 * 1024
+    _legacy = MappingProxyType({})  # create/attach never take overrides
+
+    def __init__(self, path, application=None, *, legacy_integer_limits=None):
+        self._bind_legacy(legacy_integer_limits)
+        super().__init__(path, application)
+
+    def _bind_legacy(self, limits):
+        if limits is None:
+            return
+        require(type(limits) is dict and len(limits) <= 256)
+        bound = {}
+        for key, limit in limits.items():
+            require(type(key) is ContentKey)
+            identifier(key.store_id)
+            identifier(key.namespace)
+            identifier(key.request_id)
+            require(type(key.role) is str and key.role == 'response')
+            require(type(key.version) is str and key.version == 'r2.content-key.v1')
+            configuration.sha256(key.sha256)
+            integer(key.length, 0, protocol.MAX_RESPONSE)
+            integer(limit, 0, 2**31 - 1)
+            require(limit == 0 or limit >= 640)
+            identity = key.namespace, key.request_id
+            require(identity not in bound)
+            bound[identity] = (replace(key), limit)
+        self._legacy = MappingProxyType(bound)
+
+    def _observed(self, job, raw, request):
+        legacy = self._legacy.get((request.namespace, request.request_id))
+        result = _classified(job, raw, None if legacy is None else legacy[1])
+        usage = result['usage']
+        never_sent = result['send_state'] == 'not_sent'
+        terminal = result['remote_state'] in ('terminal', 'not_started')
+        anomaly = usage['status'] == 'invalid' or (usage['output_tokens'] or 0) > request.output_limit
+        good = terminal and result['code'] == 'OK' and not anomaly
+        observation = WireObservation(1, terminal, 'ok' if good else 'error' if terminal else 'unknown',
+            result['output_text'] if good else None, 0 if never_sent else usage['output_tokens'],
+            terminal and (never_sent or usage['status'] == 'known'), anomaly)
+        if anomaly:
+            result['code'] = 'USAGE_CONTRACT_VIOLATION'
+        return result, observation
 
     def _payload_capacity_used(self, db):
         return sum(len(c['request']['input_text'].encode('utf-8')) +
@@ -192,6 +223,7 @@ class _ModelStore(Runtime):
             require(len(histories) == meta['control_count'], 'INTEGRITY_FAILURE')
             require(sorted(i['sequence'] for i in histories.values()) == list(range(1, len(histories)+1)), 'INTEGRITY_FAILURE')
             expected_approvals = {}
+            eligible = {}
             current_revision = 1
             historical_cfg = self._data(db, 'rt_model_configs', current_revision)
             for key, item in sorted(histories.items(), key=lambda pair: pair[1]['sequence']):
@@ -203,9 +235,19 @@ class _ModelStore(Runtime):
                     current_revision += 1
                     historical_cfg = intent['config']
                 elif item['operation'] == 'approve':
-                    require(historical_cfg['profiles'].get(intent['profile_name']) == intent['profile'], 'INTEGRITY_FAILURE')
+                    require(intent['profile_name'] in historical_cfg['profiles'] and
+                            encode(historical_cfg['profiles'][intent['profile_name']]) == encode(intent['profile']),
+                            'INTEGRITY_FAILURE')
+                    eligible[key] = []
                 if item['operation'] in ('approve', 'revoke'):
                     expected_approvals[intent['profile_name']] = key
+                # At most 128 controls and 8 profiles. A frozen profile can
+                # still issue after another profile becomes the default.
+                if historical_cfg['enabled']:
+                    for name, profile in historical_cfg['profiles'].items():
+                        active = expected_approvals.get(name)
+                        if active in eligible and histories[active]['intent']['profile'] == profile:
+                            eligible[active].append((current_revision, item['sequence']))
             require(current_revision == meta['revision'], 'INTEGRITY_FAILURE')
             require(control['approvals'] == expected_approvals, 'INTEGRITY_FAILURE')
             require(db.execute('SELECT count(*) FROM rt_model_meta').fetchone()[0] == 1, 'INTEGRITY_FAILURE')
@@ -215,19 +257,29 @@ class _ModelStore(Runtime):
             calls = self._calls(db)
             keys = {(c['request']['namespace'], c['request']['request_id']) for c in calls}
             require(keys == set(db.execute('SELECT namespace,request_id FROM rt_model_jobs')), 'INTEGRITY_FAILURE')
+            require(self._legacy.keys() <= keys, 'INTEGRITY_FAILURE')
             expected_payloads = set()
+            dispatches = []
             for call in calls:
                 r = restore(Request, call['request']);ns, rid = r.namespace, r.request_id
                 require(r.version == 'r2.request.v1', 'INTEGRITY_FAILURE')
                 job = self._job(db, ns, rid)
                 require(set(job) == {'profile', 'approval_id', 'wire_length', 'capture', 'dispatch_at_ms', 'dispatch_deadline_ms'}, 'INTEGRITY_FAILURE')
-                frozen = self._data(db, 'rt_model_configs', call['configuration_revision'])
+                revision = call['configuration_revision']
+                frozen = self._data(db, 'rt_model_configs', revision)
                 name = call['profile']['name']
-                require(frozen['active_profile'] == name and frozen['profiles'][name] == job['profile'], 'INTEGRITY_FAILURE')
+                require(frozen['active_profile'] == name and
+                        encode(frozen['profiles'][name]) == encode(job['profile']), 'INTEGRITY_FAILURE')
                 require(encode(call['profile']) == encode(asdict(next(p for p in _core(frozen).profiles if p.name == name))), 'INTEGRITY_FAILURE')
-                approval = histories[job['approval_id']]
-                require(approval['operation'] == 'approve' and approval['intent']['profile'] == job['profile'] and
-                        approval['intent']['profile_name'] == name, 'INTEGRITY_FAILURE')
+                approval_id = job['approval_id']
+                identifier(approval_id)
+                # Registration must fit its frozen revision. Dispatch can
+                # wait for a later revision with the same profile and grant.
+                positions = eligible.get(approval_id, ())
+                require(any(rev == revision for rev, _ in positions), 'INTEGRITY_FAILURE')
+                approval = histories[approval_id]
+                require(approval['intent']['profile_name'] == name and
+                        encode(approval['intent']['profile']) == encode(job['profile']), 'INTEGRITY_FAILURE')
                 require(self._payload(db, ns, rid, 'input') == r.input_text.encode('utf-8'), 'INTEGRITY_FAILURE')
                 _, wire = protocol.prepare(job['profile'], r.input_text, r.output_limit, approval['intent']['contract'])
                 require(wire == self._payload(db, ns, rid, 'wire') and type(job['wire_length']) is int and job['wire_length'] == len(wire), 'INTEGRITY_FAILURE')
@@ -236,17 +288,25 @@ class _ModelStore(Runtime):
                     integer(job['dispatch_at_ms'], 1, 253402300799999)
                     integer(job['dispatch_deadline_ms'], 1, 253402300799999)
                     require(job['dispatch_deadline_ms'] == min(r.deadline_ms, job['dispatch_at_ms'] + job['profile']['timeout_seconds'] * 1000), 'INTEGRITY_FAILURE')
-                    require(job['dispatch_at_ms'] < job['dispatch_deadline_ms'] and job['dispatch_at_ms'] <= meta['clock_ms'], 'INTEGRITY_FAILURE')
+                    require(job['dispatch_at_ms'] < job['dispatch_deadline_ms'], 'INTEGRITY_FAILURE')
+                    dispatches.append((job['dispatch_at_ms'], not call['terminal'] or call['quarantined'],
+                                       [seq for rev, seq in positions if rev >= revision]))
                 else:
                     require(job['dispatch_at_ms'] is None and job['dispatch_deadline_ms'] is None and job['capture'] is None, 'INTEGRITY_FAILURE')
                 if job['capture'] is not None:
                     expected_payloads.add((ns, rid, 'response'))
                     raw = self._payload(db, ns, rid, 'response')
-                    _, observed = _observed(job, raw, r)
+                    legacy = self._legacy.get((ns, rid))
+                    if legacy is not None:
+                        # A supplied binding cannot authorize a first settlement.
+                        expected = ContentKey(meta['store_id'], ns, rid, 'response', hashlib.sha256(raw).hexdigest(), len(raw))
+                        require(call['observations'] and legacy[0] == expected, 'INTEGRITY_FAILURE')
+                    _, observed = self._observed(job, raw, r)
                     if call['observations']:
                         require(set(call['observations']) == {'1'} and encode(call['observations']['1']['observation']) == encode(asdict(observed)), 'INTEGRITY_FAILURE')
                 else:
-                    require(not call['observations'], 'INTEGRITY_FAILURE')
+                    require(not call['observations'] and (ns, rid) not in self._legacy, 'INTEGRITY_FAILURE')
+            _check_dispatch_order(dispatches, meta['clock_ms'])
             require(expected_payloads == set(db.execute('SELECT namespace,request_id,role FROM rt_model_payloads')), 'INTEGRITY_FAILURE')
             copies = db.execute('SELECT namespace,request_id,role,body,digest FROM rt_model_copies LIMIT 769').fetchall()
             require(len(copies) <= 768, 'INTEGRITY_FAILURE')
@@ -266,6 +326,24 @@ class _ModelStore(Runtime):
             raise RuntimeFailure('INTEGRITY_FAILURE') from None
 
 
+def _check_dispatch_order(dispatches, clock_ms):
+    """Find a possible serial order without assigning an order to tied timestamps."""
+    latest_ms = floor = progress = 0
+    blocked = False
+    for at, blocks, positions in sorted(dispatches, key=lambda row: row[:2]):
+        require(not blocked, 'INTEGRITY_FAILURE')
+        # Nonblocking peers in the same millisecond share a lower bound.
+        # A blocking issue must follow all of them, even in a tie.
+        if at != latest_ms or blocks:
+            floor = progress
+        earliest = next((seq for seq in positions if seq >= floor), None)
+        require(earliest is not None, 'INTEGRITY_FAILURE')
+        # Earliest feasible positions leave the most room for later calls.
+        progress = max(progress, earliest)
+        latest_ms, blocked = at, blocks
+    require(latest_ms == clock_ms, 'INTEGRITY_FAILURE')
+
+
 class ModelRuntime:
     """R2 candidate API. One local store, one slot, explicit approvals, frozen calls."""
 
@@ -274,8 +352,9 @@ class ModelRuntime:
         """Return canonical configuration bytes without I/O or granting approval."""
         return encoded(configuration.parse(configuration_bytes))
 
-    def __init__(self, path, application=None):
-        self._store = _ModelStore(path, application)
+    def __init__(self, path, application=None, *, legacy_integer_limits=None):
+        """Reopen with optional archived response ContentKey -> original Python digit limit."""
+        self._store = _ModelStore(path, application, legacy_integer_limits=legacy_integer_limits)
 
     @classmethod
     def create(cls, path, configuration_bytes, application=None):
@@ -381,26 +460,45 @@ class ModelRuntime:
             s._save_payload(db, ns, rid, 'wire', wire)
             return receipt
 
+    def _check_history_read(self, db, call):
+        s = self._store
+        s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+
+    def _readable_call(self, db, namespace, request_id):
+        call = self._store._call(db, namespace, request_id)
+        self._check_history_read(db, call)
+        return call
+
     def _snapshot(self, namespace, request_id):
         identifier(namespace);identifier(request_id);s = self._store
         with s._transaction(('snapshot', namespace, request_id), readonly=True) as db:
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            call = self._readable_call(db, namespace, request_id)
             return call, s._job(db, namespace, request_id)
 
     def status(self, namespace, request_id):
-        call, job = self._snapshot(namespace, request_id)
+        identifier(namespace); identifier(request_id)
+        s = self._store
+        with s._transaction(('snapshot', namespace, request_id), readonly=True) as db:
+            return self._read_status(db, namespace, request_id, s._job(db, namespace, request_id))
+
+    def _read_status(self, db, namespace, request_id, job):
+        """Classify the local capture in the same snapshot as the call and read grant."""
+        call = self._readable_call(db, namespace, request_id)
         result = None
         if job['capture'] is not None:
-            result, _ = _observed(job, self.read_payload(namespace, request_id, 'response'), restore(Request, call['request']))
+            raw = self._store._payload(db, namespace, request_id, 'response')
+            result, _ = self._store._observed(job, raw, restore(Request, call['request']))
         return ModelStatus(self._store._state(call), job['capture'] is not None,
             None if result is None else result['capture_complete'], None if result is None else result['send_state'],
             None if result is None else result['remote_state'], None if result is None else result['code'],
             None if result is None else result['usage']['status'], job['profile']['model'])
 
+    def _prepare_run(self, namespace, request_id):
+        return self._snapshot(namespace, request_id)
+
     def run(self, namespace, request_id):
         """Issue once after preflight. A restarted/repeated run only reconciles capture."""
-        call, job = self._snapshot(namespace, request_id)
+        call, job = self._prepare_run(namespace, request_id)
         if call['issued']:
             return self.recover(namespace, request_id)
         if call['cancelled']:
@@ -456,7 +554,7 @@ class ModelRuntime:
         with s._transaction(('recover', namespace, request_id)) as db:
             call = s._call(db, namespace, request_id);job = s._job(db, namespace, request_id)
             if job['capture'] is not None:
-                _, observation = _observed(job, s._payload(db, namespace, request_id, 'response'), restore(Request, call['request']))
+                _, observation = s._observed(job, s._payload(db, namespace, request_id, 'response'), restore(Request, call['request']))
                 s._observe(db, namespace, request_id, observation)
                 s._checkpoint('before_settlement_commit')
         return self.status(namespace, request_id)
@@ -476,8 +574,7 @@ class ModelRuntime:
         identifier(namespace);identifier(request_id)
         require(role in ('input', 'wire', 'response'));s = self._store
         with s._transaction(('payload', namespace, request_id, role), readonly=True) as db:
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            self._readable_call(db, namespace, request_id)
             if role == 'response':
                 # Absence before capture is a normal state. Once capture exists,
                 # the audited payload must exist too, including a zero-byte body.
@@ -493,8 +590,7 @@ class ModelRuntime:
         s = self._store
         with s._transaction(('copy-intent', namespace, request_id, role)) as db:
             # Order the export grant with application revocation before external I/O.
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            self._readable_call(db, namespace, request_id)
             key = ContentKey(s._metadata(db)['store_id'], namespace, request_id, role,
                              hashlib.sha256(raw).hexdigest(), len(raw))
             row = db.execute('SELECT body,digest FROM rt_model_copies WHERE namespace=? AND request_id=? AND role=?',
@@ -510,6 +606,11 @@ class ModelRuntime:
         found = port.read(key)
         require(port.identity == target, 'STALE')
         if found is None:
+            # The external lookup ran outside SQLite. A revocation committed
+            # during that lookup must stop a write that has not yet started.
+            with s._transaction(('copy-write-check', namespace, request_id, role), readonly=True) as db:
+                self._readable_call(db, namespace, request_id)
+            require(port.identity == target, 'STALE')
             port.put_if_absent(key, raw)
             require(port.identity == target, 'STALE')
             found = port.read(key)
@@ -517,8 +618,7 @@ class ModelRuntime:
         require(port.identity == target, 'STALE')
         with s._transaction(('copy-verified', namespace, request_id, role)) as db:
             # Application read permission may have changed while external I/O ran.
-            call = s._call(db, namespace, request_id)
-            s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            self._readable_call(db, namespace, request_id)
             item['verified'] = True
             db.execute('UPDATE rt_model_copies SET body=?,digest=? WHERE namespace=? AND request_id=? AND role=?',
                        (encode(item), fingerprint(item), namespace, request_id, role))

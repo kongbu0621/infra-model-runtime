@@ -13,8 +13,8 @@ import secrets
 
 from . import configuration
 from .content import ContentKey
-from .contracts import Budget, RuntimeFailure, Request, encode, fingerprint, identifier, integer, require, restore
-from .model import ModelRuntime, ModelStatus, _ModelStore, _core, _observed
+from .contracts import Budget, RuntimeFailure, encode, fingerprint, identifier, integer, require
+from .model import ModelRuntime, _ModelStore, _core
 from .ports import ApplicationPort, LocalTransaction
 from .runtime import Runtime
 
@@ -223,8 +223,9 @@ class HostedModelRuntime(ModelRuntime):
     is damage, never a reason to recreate it from staging or send another POST.
     Existing R2 stores must not be opened through this class (or vice versa).
     """
-    def __init__(self, path, application, *, host, content, closed_history=None):
+    def __init__(self, path, application, *, host, content, closed_history=None, legacy_integer_limits=None):
         store = self._new_store(path, application, host, content, closed_history)
+        store._bind_legacy(legacy_integer_limits)
         with store._transaction(('open',), readonly=True) as db:
             store._store_id = store._metadata(db)['store_id']
         self._store = store
@@ -265,14 +266,29 @@ class HostedModelRuntime(ModelRuntime):
         instance._store = store
         return instance
 
-    def _content(self, namespace, request_id, role, *, confirm=False):
+    def _content_needed(self, db, namespace, request_id, operation):
+        if operation == 'settle':
+            return True
+        call = self._store._call(db, namespace, request_id)
+        # A peer may already have issued the request. End preparation before
+        # checking copy permission so the caller can reconcile that capture.
+        if operation == 'prepare' and (call['issued'] or call['cancelled']):
+            return False
+        self._check_history_read(db, call)
+        return True
+
+    def _content(self, namespace, request_id, role, *, operation):
+        """Return the confirmed key and bytes, or None if preparation stopped."""
         identifier(namespace); identifier(request_id)
         require(role in ('input', 'wire', 'response'))
+        require(operation in ('read', 'copy') or
+                (operation == 'prepare' and role in ('input', 'wire')) or
+                (operation == 'settle' and role == 'response'))
+        confirm = operation != 'read'
         s = self._store
         with s._transaction(('content-intent', namespace, request_id, role), readonly=not confirm) as db:
-            call = s._call(db, namespace, request_id)
-            if not confirm:
-                s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+            if not self._content_needed(db, namespace, request_id, operation):
+                return None
             if role == 'response':
                 require(s._job(db, namespace, request_id)['capture'] is not None, 'UNAVAILABLE')
             raw = s._payload(db, namespace, request_id, role)
@@ -300,6 +316,8 @@ class HostedModelRuntime(ModelRuntime):
                 current = s._unpack(db.execute(
                     'SELECT body,digest FROM rt_model_copies WHERE namespace=? AND request_id=? AND role=?',
                     (namespace, request_id, role)).fetchone())
+                if not self._content_needed(db, namespace, request_id, operation):
+                    return None
             require(_binding(s.host, s.content, s.closed_history) == s.binding, 'STALE')
             if not current['verified']:
                 s.content.put_if_absent(key, raw)
@@ -316,45 +334,44 @@ class HostedModelRuntime(ModelRuntime):
                 db.execute('UPDATE rt_model_copies SET body=?,digest=? WHERE namespace=? AND request_id=? AND role=?',
                            (encode(item), fingerprint(item), namespace, request_id, role))
             else:
-                call = s._call(db, namespace, request_id)
-                s._hook(db, 'read', restore(Request, call['request']), s._state(call), True, None, readonly=True)
+                self._readable_call(db, namespace, request_id)
         return key, found
 
-    def run(self, namespace, request_id):
+    def _prepare_run(self, namespace, request_id):
         identifier(namespace); identifier(request_id)
-        with self._store._transaction(('run-state', namespace, request_id), readonly=True) as db:
-            call = self._store._call(db, namespace, request_id)
+        s = self._store
+        with s._transaction(('run-state', namespace, request_id), readonly=True) as db:
+            call = s._call(db, namespace, request_id)
         if call['issued']:
-            return self.recover(namespace, request_id)
+            return call, None
         if not call['cancelled']:
             for role in ('input', 'wire'):
-                self._content(namespace, request_id, role, confirm=True)
-        return super().run(namespace, request_id)
+                if self._content(namespace, request_id, role, operation='prepare') is None:
+                    break
+        # External I/O releases the host lock. Decide between recovery and
+        # dispatch in one fresh snapshot, including after the last readback.
+        with s._transaction(('snapshot', namespace, request_id), readonly=True) as db:
+            call = s._call(db, namespace, request_id)
+            if call['issued']:
+                return call, None
+            self._check_history_read(db, call)
+            return call, s._job(db, namespace, request_id)
 
     def recover(self, namespace, request_id):
-        # Recovery is accounting/persistence, so revoked business read access
-        # cannot prevent settlement of an already captured original response.
+        identifier(namespace); identifier(request_id)
         s = self._store
         with s._transaction(('capture-state', namespace, request_id), readonly=True) as db:
             job = s._job(db, namespace, request_id)
-        if job['capture'] is not None:
-            self._content(namespace, request_id, 'response', confirm=True)
-        # Base recover returns status (permission checked) after committing.
+            if job['capture'] is None:
+                # A later capture was not confirmed by this recovery. Do not
+                # observe it in a second transaction without checking content.
+                return self._read_status(db, namespace, request_id, job)
+        # Confirmation and accounting precede the grant check for status.
+        self._content(namespace, request_id, 'response', operation='settle')
         return super().recover(namespace, request_id)
 
-    def status(self, namespace, request_id):
-        call, job = self._snapshot(namespace, request_id)
-        result = None
-        if job['capture'] is not None:
-            raw = ModelRuntime.read_payload(self, namespace, request_id, 'response')
-            result, _ = _observed(job, raw, restore(Request, call['request']))
-        return ModelStatus(self._store._state(call), job['capture'] is not None,
-            None if result is None else result['capture_complete'], None if result is None else result['send_state'],
-            None if result is None else result['remote_state'], None if result is None else result['code'],
-            None if result is None else result['usage']['status'], job['profile']['model'])
-
     def read_payload(self, namespace, request_id, role):
-        return self._content(namespace, request_id, role)[1]
+        return self._content(namespace, request_id, role, operation='read')[1]
 
     def read_result(self, namespace, request_id, *, history=False, now_ms=None):
         # Check eligibility before external reads and again at final delivery.
@@ -367,6 +384,6 @@ class HostedModelRuntime(ModelRuntime):
         require(port is self._store.content, 'DENIED')
         # Explicit copy is a user-visible read, unlike internal persistence.
         self._snapshot(namespace, request_id)
-        key = self._content(namespace, request_id, role, confirm=True)[0]
+        key = self._content(namespace, request_id, role, operation='copy')[0]
         self._snapshot(namespace, request_id)
         return key

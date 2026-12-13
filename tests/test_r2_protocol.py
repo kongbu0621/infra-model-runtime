@@ -63,6 +63,58 @@ class ModelProtocolTests(unittest.TestCase):
         found=protocol.interpret('openai_chat',200,encoded(raw),True)
         self.assertEqual((found['remote_state'],found['code']),('terminal','OUTPUT_INVALID'))
 
+    def test_chat_tool_fields_and_finish_reason_are_independent(self):
+        adapter = 'openai_chat'
+        function = dict(name='lookup', arguments='{}')
+        tool = dict(type='function', id='call_1', function=function)
+        text = json.dumps({'tool_calls': [tool]})
+        for reason, fields, code in (
+            ('stop', {}, 'OK'),
+            ('stop', {'tool_calls': None}, 'OK'),
+            ('stop', {'tool_calls': []}, 'OK'),
+            ('stop', {'tool_calls': {}}, 'OUTPUT_INVALID'),
+            ('stop', {'tool_calls': False}, 'OUTPUT_INVALID'),
+            ('stop', {'tool_calls': [tool]}, 'OUTPUT_INVALID'),
+            ('stop', {'function_call': {}}, 'OUTPUT_INVALID'),
+            ('stop', {'function_call': function}, 'OUTPUT_INVALID'),
+            ('tool_calls', {}, 'OUTPUT_INVALID'),
+            ('function_call', {}, 'OUTPUT_INVALID'),
+            (None, {}, 'OUTCOME_UNKNOWN'),
+        ):
+            with self.subTest(reason=reason, fields=fields):
+                body = json.loads(response(adapter, text=text))
+                choice = body['choices'][0]
+                choice['finish_reason'] = reason
+                choice['message'].update(fields)
+                result = protocol.interpret(adapter, 200, encoded(body), True)
+                self.assertEqual(result['remote_state'], 'unknown' if reason is None else 'terminal')
+                self.assertEqual(result['finish_reason'], reason)
+                self.assertEqual(result['code'], code)
+                self.assertEqual(result['output_text'], text if code == 'OK' else None)
+                self.assertEqual(result['usage']['output_tokens'], 2)
+
+    def test_responses_tool_item_and_response_status_are_independent(self):
+        adapter = 'openai_responses'
+        call = dict(type='function_call', call_id='call_1', name='lookup', arguments='{}')
+        text = json.dumps({'output': [call]})
+        for status, call_index, code in (
+            ('completed', None, 'OK'),
+            ('completed', 0, 'OUTPUT_INVALID'),
+            ('completed', 1, 'OUTPUT_INVALID'),
+            ('incomplete', None, 'OUTPUT_INVALID'),
+            ('in_progress', None, 'OUTCOME_UNKNOWN'),
+        ):
+            with self.subTest(status=status, call_index=call_index):
+                body = json.loads(response(adapter, text=text, status=status))
+                if call_index is not None:
+                    body['output'].insert(call_index, call)
+                result = protocol.interpret(adapter, 200, encoded(body), True)
+                self.assertEqual(result['remote_state'], 'unknown' if status == 'in_progress' else 'terminal')
+                self.assertEqual(result['finish_reason'], None if status == 'in_progress' else status)
+                self.assertEqual(result['code'], code)
+                self.assertEqual(result['output_text'], text if code == 'OK' else None)
+                self.assertEqual(result['usage']['output_tokens'], 2)
+
     def test_usage_units_types_missing_and_invalid_higher_output(self):
         for adapter,fields in (('openai_responses',('input_tokens','output_tokens')),('openai_chat',('prompt_tokens','completion_tokens'))):
             u={fields[0]:4096,fields[1]:32,'total_tokens':4128}
