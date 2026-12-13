@@ -144,7 +144,7 @@ for case, complete, code, text, expected_usage in cases:
 | bad_total | `USAGE_CONTRACT_VIOLATION` | 均不可读 | 2 / 30 | 释放，隔离新发放 |
 | over | `USAGE_CONTRACT_VIOLATION` | 均不可读 | 40 / 0 | 释放，隔离新发放 |
 
-这里的不可读均为 `read_result` 返回错误 `UNAVAILABLE`。可读时返回原始 JSON 文本。已用为零且仍有预留时，不能断言实际消耗为零。宿主接入还要核对自身权限与业务资格。
+这里的不可读均为 `read_result` 返回错误 `UNAVAILABLE`。可读时返回原始 JSON 文本。已用为零且仍有预留时，不能断言实际消耗为零。宿主接入还要核对[内容确认与交付资格](#r3-内容确认与业务读取)。
 
 ### 混合输出同时缺少身份或用量异常
 
@@ -175,6 +175,25 @@ for case, complete, code, text, expected_usage in cases:
 | 捕获事务提交后或结算事务提交前 | 已有回包，分类 OK，调用仍为 unknown，结果不可读，预留 32 | 调用结算为 ok，结果可读，已用 2，预留 0，释放执行槽 |
 
 另以 14 种响应、两种适配器和三个中断点复核 84 组。每组在隔离子进程中用 `SIGKILL` 中断，在新进程检查、恢复并重放已发放的原请求，传输替身只收到一次调用。恢复前后均核对当前与历史读取、预算、应用结算次数和 SQLite 完整性。有保存回包时仍按各自分类处理，不能将 valid 的结论套到用量异常或不完整捕获。无回包时 `recover` 只核对本地记录，不向服务商查询或补发。另见[进程恢复回归](../tests/test_r2_process_recovery.py)。
+
+## R3 内容确认与业务读取
+
+[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L334-L343)。
+
+**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L345-L354) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
+
+**恢复后**，在测试授予的读权下，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L356-L364) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
+
+| 响应条件 | 恢复后的状态码 | `usage_status` | `call.usage_final` | 已用 / 仍预留 |
+| --- | --- | --- | --- | --- |
+| 正文内含调用数据，HTTP 200 | `OK` | known | true | 2 / 0 |
+| 另有协议层调用，HTTP 200 | `OUTPUT_INVALID` | known | true | 2 / 0 |
+| 与第二行同一响应体，实际比声明长度少 1 字节 | `OUTCOME_UNKNOWN` | missing | false | 0 / 32 |
+| 与第二行同一响应体，完整收到 HTTP 429 | `RATE_LIMITED` | missing | false | 0 / 32 |
+| 在第二行基础上去掉响应 ID | `OUTCOME_UNKNOWN` | known | false | 2 / 30 |
+| 在第五行基础上把总量加 1 | `USAGE_CONTRACT_VIOLATION` | invalid | false | 2 / 30 |
+
+前两行释放执行槽，后四行保持占用，最后一行还隔离新发放。`usage_status=known` 只表示这次报告的数值自洽，缺响应 ID 时仍不能确认最终用量。核对原始响应时，即使字节能解析成完整对象，也不能绕过 HTTP 状态、捕获完整性和业务读权，将其当成交付结果或工具授权。
 
 ## 如果消费者需要原生工具调用
 
