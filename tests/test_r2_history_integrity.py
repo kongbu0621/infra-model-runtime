@@ -1,6 +1,7 @@
 """Model history invariants are checked independently of stored JSON digests."""
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import replace
 import json
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,7 @@ from infra_model_runtime import transport
 from infra_model_runtime.contracts import encode, fingerprint
 from infra_model_runtime._boundary import encoded
 from r2_fixtures import CONTRACT, configuration, response
+from test_r2_json_replay import ReplayStore
 
 
 class ModelHistoryTests(unittest.TestCase):
@@ -201,6 +203,104 @@ class ModelHistoryTests(unittest.TestCase):
                 self.assertEqual((caught.exception.code,caught.exception.commit_state),(code,'not_applicable'))
                 self.assertEqual(before,self.path.read_bytes())
                 self.assertEqual(self.runtime.budget().issued_calls,0)
+
+
+class SerialDispatchHistoryTests(ReplayStore):
+    def rejects_inconsistent_history(self, runtime, send):
+        saved = self.path.read_bytes()
+        sent = send.call_count
+        with patch.object(self.port, 'read', side_effect=AssertionError('external read')):
+            for op in (self.reopen, lambda: runtime.run('example', 'job'),
+                       lambda: runtime.recover('example', 'job')):
+                with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
+                    op()
+                self.assertEqual(send.call_count, sent)
+                self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_queued_rows_cannot_erase_the_latest_dispatch(self):
+        for hosted in (False, True):
+            for earlier in (False, True):
+                with self.subTest(hosted=hosted, earlier=earlier), \
+                        patch.object(transport, 'invoke', return_value=(self.meta, response())) as send:
+                    runtime = self.setup_store(hosted)
+                    now = self.job.deadline_ms - 30000
+                    if earlier:
+                        runtime.submit(replace(self.job, request_id='earlier'))
+                        with patch.object(time, 'time_ns', return_value=(now - 1) * 1000000):
+                            runtime.run('example', 'earlier')
+                    with closing(sqlite3.connect(self.path)) as db:
+                        queued = {table: db.execute(
+                            f"SELECT body,digest FROM {table} WHERE request_id='job'").fetchone()
+                            for table in ('rt_calls', 'rt_model_jobs')}
+
+                    def stop(phase):
+                        if phase == 'after_remote':
+                            raise KeyboardInterrupt
+
+                    with patch.object(time, 'time_ns', return_value=now * 1000000), \
+                            patch.object(runtime._store, '_checkpoint', side_effect=stop), \
+                            self.assertRaises(KeyboardInterrupt):
+                        runtime.run('example', 'job')
+                    # A normal restart preserves the issued call with no capture.
+                    self.assertTrue(self.reopen().run('example', 'job').call.issued)
+                    self.assertEqual(runtime.budget().output_reserved, 32)
+                    self.assertEqual(send.call_count, 1 + int(earlier))
+                    # A mixed snapshot keeps the issue clock but contains two
+                    # internally valid rows from before that issue.
+                    with closing(sqlite3.connect(self.path)) as db, db:
+                        for table, row in queued.items():
+                            db.execute(f"UPDATE {table} SET body=?,digest=? WHERE request_id='job'", row)
+                    self.rejects_inconsistent_history(runtime, send)
+
+    def test_blocking_dispatch_cannot_precede_another_issue(self):
+        for hosted in (False, True):
+            for kind in ('unknown', 'quarantined'):
+                with self.subTest(hosted=hosted, kind=kind):
+                    runtime = self.setup_store(hosted)
+                    runtime.submit(replace(self.job, request_id='previous'))
+                    now = self.job.deadline_ms - 30000
+                    last = response(id=None) if kind == 'unknown' else response(output=33)
+                    # Missing usage keeps a reservation but does not hold the slot.
+                    with patch.object(transport, 'invoke', side_effect=[
+                            (self.meta, response(usage=None)), (self.meta, last)]) as send, \
+                            patch.object(time, 'time_ns', return_value=now * 1000000):
+                        runtime.run('example', 'previous')
+                        status = runtime.run('example', 'job')
+                        self.assertEqual(self.reopen().run('example', 'job'), status)
+                        self.assertEqual(send.call_count, 2)
+                        self.assertEqual(runtime.budget().quarantined, kind == 'quarantined')
+                        self.assertEqual(runtime.budget().execution_occupied, int(kind == 'unknown'))
+                        # Same-millisecond calls are legal. Move only the blocking
+                        # one earlier, preserving its individual timeout.
+                        with closing(sqlite3.connect(self.path)) as db, db:
+                            job = json.loads(db.execute(
+                                "SELECT body FROM rt_model_jobs WHERE request_id='job'").fetchone()[0])
+                            job['dispatch_at_ms'] -= 1
+                            job['dispatch_deadline_ms'] -= 1
+                            db.execute("UPDATE rt_model_jobs SET body=?,digest=? WHERE request_id='job'",
+                                       (encode(job), fingerprint(job)))
+                        self.rejects_inconsistent_history(runtime, send)
+
+    def test_only_one_call_can_block_even_with_equal_dispatch_times(self):
+        for hosted in (False, True):
+            with self.subTest(hosted=hosted), patch.object(transport, 'invoke', side_effect=[
+                    (self.meta, response()), (self.meta, response(output=33))]) as send:
+                runtime = self.setup_store(hosted)
+                runtime.submit(replace(self.job, request_id='second'))
+                with patch.object(time, 'time_ns', return_value=(self.job.deadline_ms - 30000) * 1000000):
+                    with patch.object(self.app, 'settle', side_effect=RuntimeFailure('PAUSE')), \
+                            self.assertRaisesRegex(RuntimeFailure, 'PAUSE'):
+                        runtime.run('example', 'job')
+                    with closing(sqlite3.connect(self.path)) as db:
+                        pending = db.execute("SELECT body,digest FROM rt_calls WHERE request_id='job'").fetchone()
+                    runtime.recover('example', 'job')
+                    runtime.run('example', 'second')
+                    self.assertTrue(self.reopen().budget().quarantined)
+                    self.assertEqual(send.call_count, 2)
+                    # Lose the first settlement while retaining the second issue.
+                    with closing(sqlite3.connect(self.path)) as db, db:
+                        db.execute("UPDATE rt_calls SET body=?,digest=? WHERE request_id='job'", pending)
+                    self.rejects_inconsistent_history(runtime, send)
 
 
 if __name__=='__main__':unittest.main()

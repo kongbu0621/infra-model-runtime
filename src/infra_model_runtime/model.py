@@ -256,6 +256,8 @@ class _ModelStore(Runtime):
             require(keys == set(db.execute('SELECT namespace,request_id FROM rt_model_jobs')), 'INTEGRITY_FAILURE')
             require(self._legacy.keys() <= keys, 'INTEGRITY_FAILURE')
             expected_payloads = set()
+            latest_dispatch = 0
+            blocked = False
             for call in calls:
                 r = restore(Request, call['request']);ns, rid = r.namespace, r.request_id
                 require(r.version == 'r2.request.v1', 'INTEGRITY_FAILURE')
@@ -286,7 +288,13 @@ class _ModelStore(Runtime):
                     integer(job['dispatch_at_ms'], 1, 253402300799999)
                     integer(job['dispatch_deadline_ms'], 1, 253402300799999)
                     require(job['dispatch_deadline_ms'] == min(r.deadline_ms, job['dispatch_at_ms'] + job['profile']['timeout_seconds'] * 1000), 'INTEGRITY_FAILURE')
-                    require(job['dispatch_at_ms'] < job['dispatch_deadline_ms'] and job['dispatch_at_ms'] <= meta['clock_ms'], 'INTEGRITY_FAILURE')
+                    require(job['dispatch_at_ms'] < job['dispatch_deadline_ms'], 'INTEGRITY_FAILURE')
+                    latest_dispatch = max(latest_dispatch, job['dispatch_at_ms'])
+                    # One serial slot. Either condition prevents another issue.
+                    # Equal timestamps alone cannot order two calls.
+                    if not call['terminal'] or call['quarantined']:
+                        require(not blocked and job['dispatch_at_ms'] == meta['clock_ms'], 'INTEGRITY_FAILURE')
+                        blocked = True
                 else:
                     require(job['dispatch_at_ms'] is None and job['dispatch_deadline_ms'] is None and job['capture'] is None, 'INTEGRITY_FAILURE')
                 if job['capture'] is not None:
@@ -302,6 +310,8 @@ class _ModelStore(Runtime):
                         require(set(call['observations']) == {'1'} and encode(call['observations']['1']['observation']) == encode(asdict(observed)), 'INTEGRITY_FAILURE')
                 else:
                     require(not call['observations'] and (ns, rid) not in self._legacy, 'INTEGRITY_FAILURE')
+            # The issue transaction writes the clock and the job together.
+            require(latest_dispatch == meta['clock_ms'], 'INTEGRITY_FAILURE')
             require(expected_payloads == set(db.execute('SELECT namespace,request_id,role FROM rt_model_payloads')), 'INTEGRITY_FAILURE')
             copies = db.execute('SELECT namespace,request_id,role,body,digest FROM rt_model_copies LIMIT 769').fetchall()
             require(len(copies) <= 768, 'INTEGRITY_FAILURE')
