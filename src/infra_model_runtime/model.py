@@ -223,7 +223,7 @@ class _ModelStore(Runtime):
             require(len(histories) == meta['control_count'], 'INTEGRITY_FAILURE')
             require(sorted(i['sequence'] for i in histories.values()) == list(range(1, len(histories)+1)), 'INTEGRITY_FAILURE')
             expected_approvals = {}
-            approved_at, replaced_at = {}, {}
+            eligible = {}
             current_revision = 1
             historical_cfg = self._data(db, 'rt_model_configs', current_revision)
             for key, item in sorted(histories.items(), key=lambda pair: pair[1]['sequence']):
@@ -238,13 +238,16 @@ class _ModelStore(Runtime):
                     require(intent['profile_name'] in historical_cfg['profiles'] and
                             encode(historical_cfg['profiles'][intent['profile_name']]) == encode(intent['profile']),
                             'INTEGRITY_FAILURE')
-                    approved_at[key] = current_revision
+                    eligible[key] = []
                 if item['operation'] in ('approve', 'revoke'):
-                    name = intent['profile_name']
-                    previous = expected_approvals.get(name)
-                    if previous in approved_at:
-                        replaced_at[previous] = current_revision
-                    expected_approvals[name] = key
+                    expected_approvals[intent['profile_name']] = key
+                # At most 128 controls and 8 profiles. A frozen profile can
+                # still issue after another profile becomes the default.
+                if historical_cfg['enabled']:
+                    for name, profile in historical_cfg['profiles'].items():
+                        active = expected_approvals.get(name)
+                        if active in eligible and histories[active]['intent']['profile'] == profile:
+                            eligible[active].append((current_revision, item['sequence']))
             require(current_revision == meta['revision'], 'INTEGRITY_FAILURE')
             require(control['approvals'] == expected_approvals, 'INTEGRITY_FAILURE')
             require(db.execute('SELECT count(*) FROM rt_model_meta').fetchone()[0] == 1, 'INTEGRITY_FAILURE')
@@ -256,8 +259,7 @@ class _ModelStore(Runtime):
             require(keys == set(db.execute('SELECT namespace,request_id FROM rt_model_jobs')), 'INTEGRITY_FAILURE')
             require(self._legacy.keys() <= keys, 'INTEGRITY_FAILURE')
             expected_payloads = set()
-            latest_dispatch = 0
-            blocked = False
+            dispatches = []
             for call in calls:
                 r = restore(Request, call['request']);ns, rid = r.namespace, r.request_id
                 require(r.version == 'r2.request.v1', 'INTEGRITY_FAILURE')
@@ -271,12 +273,10 @@ class _ModelStore(Runtime):
                 require(encode(call['profile']) == encode(asdict(next(p for p in _core(frozen).profiles if p.name == name))), 'INTEGRITY_FAILURE')
                 approval_id = job['approval_id']
                 identifier(approval_id)
-                # Registration records a revision, not a control sequence. Both
-                # endpoints are inclusive: withdrawal may follow registration
-                # without advancing the configuration revision.
-                require(approval_id in approved_at and
-                        approved_at[approval_id] <= revision <= replaced_at.get(approval_id, meta['revision']),
-                        'INTEGRITY_FAILURE')
+                # Registration must fit its frozen revision. Dispatch can
+                # wait for a later revision with the same profile and grant.
+                positions = eligible.get(approval_id, ())
+                require(any(rev == revision for rev, _ in positions), 'INTEGRITY_FAILURE')
                 approval = histories[approval_id]
                 require(approval['intent']['profile_name'] == name and
                         encode(approval['intent']['profile']) == encode(job['profile']), 'INTEGRITY_FAILURE')
@@ -289,12 +289,8 @@ class _ModelStore(Runtime):
                     integer(job['dispatch_deadline_ms'], 1, 253402300799999)
                     require(job['dispatch_deadline_ms'] == min(r.deadline_ms, job['dispatch_at_ms'] + job['profile']['timeout_seconds'] * 1000), 'INTEGRITY_FAILURE')
                     require(job['dispatch_at_ms'] < job['dispatch_deadline_ms'], 'INTEGRITY_FAILURE')
-                    latest_dispatch = max(latest_dispatch, job['dispatch_at_ms'])
-                    # One serial slot. Either condition prevents another issue.
-                    # Equal timestamps alone cannot order two calls.
-                    if not call['terminal'] or call['quarantined']:
-                        require(not blocked and job['dispatch_at_ms'] == meta['clock_ms'], 'INTEGRITY_FAILURE')
-                        blocked = True
+                    dispatches.append((job['dispatch_at_ms'], not call['terminal'] or call['quarantined'],
+                                       [seq for rev, seq in positions if rev >= revision]))
                 else:
                     require(job['dispatch_at_ms'] is None and job['dispatch_deadline_ms'] is None and job['capture'] is None, 'INTEGRITY_FAILURE')
                 if job['capture'] is not None:
@@ -310,8 +306,7 @@ class _ModelStore(Runtime):
                         require(set(call['observations']) == {'1'} and encode(call['observations']['1']['observation']) == encode(asdict(observed)), 'INTEGRITY_FAILURE')
                 else:
                     require(not call['observations'] and (ns, rid) not in self._legacy, 'INTEGRITY_FAILURE')
-            # The issue transaction writes the clock and the job together.
-            require(latest_dispatch == meta['clock_ms'], 'INTEGRITY_FAILURE')
+            _check_dispatch_order(dispatches, meta['clock_ms'])
             require(expected_payloads == set(db.execute('SELECT namespace,request_id,role FROM rt_model_payloads')), 'INTEGRITY_FAILURE')
             copies = db.execute('SELECT namespace,request_id,role,body,digest FROM rt_model_copies LIMIT 769').fetchall()
             require(len(copies) <= 768, 'INTEGRITY_FAILURE')
@@ -329,6 +324,24 @@ class _ModelStore(Runtime):
             raise
         except (KeyError, TypeError, ValueError, RuntimeFailure) as exc:
             raise RuntimeFailure('INTEGRITY_FAILURE') from None
+
+
+def _check_dispatch_order(dispatches, clock_ms):
+    """Find a possible serial order without assigning an order to tied timestamps."""
+    latest_ms = floor = progress = 0
+    blocked = False
+    for at, blocks, positions in sorted(dispatches, key=lambda row: row[:2]):
+        require(not blocked, 'INTEGRITY_FAILURE')
+        # Nonblocking peers in the same millisecond share a lower bound.
+        # A blocking issue must follow all of them, even in a tie.
+        if at != latest_ms or blocks:
+            floor = progress
+        earliest = next((seq for seq in positions if seq >= floor), None)
+        require(earliest is not None, 'INTEGRITY_FAILURE')
+        # Earliest feasible positions leave the most room for later calls.
+        progress = max(progress, earliest)
+        latest_ms, blocked = at, blocks
+    require(latest_ms == clock_ms, 'INTEGRITY_FAILURE')
 
 
 class ModelRuntime:

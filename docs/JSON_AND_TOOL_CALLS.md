@@ -129,7 +129,7 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 跨进程重放时的整数边界
 
-同一响应在结算和重开数据库时都会被解析。旧版直接使用 Python 进程的十进制整数转换上限。响应正文中一个 641 位整数就可能在写入进程中通过，在上限为 640 的读取进程中被拒绝。反过来，放宽上限也可能让先前拒绝的整数通过解析。两种变化都可能令[历史核对](../src/infra_model_runtime/model.py#L300-L312)误报 `INTEGRITY_FAILURE`，阻止重开原库。
+同一响应在结算和重开数据库时都会被解析。旧版直接使用 Python 进程的十进制整数转换上限。响应正文中一个 641 位整数就可能在写入进程中通过，在上限为 640 的读取进程中被拒绝。反过来，放宽上限也可能让先前拒绝的整数通过解析。两种变化都可能令[历史核对](../src/infra_model_runtime/model.py#L296-L308)误报 `INTEGRITY_FAILURE`，阻止重开原库。
 
 [当前解析器](../src/infra_model_runtime/protocol.py#L16-L85)对两种协议默认都按单个整数最多 4300 位处理，负号不计入位数，不修改进程设置。位置不同，超限的后果也不同。
 
@@ -179,9 +179,9 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 进程中断后先核对原调用
 
-[`status`](../src/infra_model_runtime/model.py#L465-L481) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
+[`status`](../src/infra_model_runtime/model.py#L478-L494) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
 
-以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L526-L547)，再核对 `call`、读回和预算。
+以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L539-L560)，再核对 `call`、读回和预算。
 
 | 中断位置 | 新进程恢复前 | 本地恢复后 |
 | --- | --- | --- |
@@ -192,17 +192,25 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 发放记录来自不同时点
 
-[串行历史测试](../tests/test_r2_history_integrity.py#L208-L303)先模拟请求已经发送、回包尚未持久化时中断。正常重开仍保留一次发放和 32 个输出 token 的预留，重放不再发送。
+[串行历史测试](../tests/test_r2_history_integrity.py#L208-L304)先模拟请求已经发送、回包尚未持久化时中断。正常重开仍保留一次发放和 32 个输出 token 的预留，重放不再发送。
 
 再在临时库中保留最新发放时间，单独将调用和任务两行换回发放前的快照。两行各自的摘要都正确，合起来却无法解释本库最后一次发放。修复前，重开可能把原请求当成待发请求。现在重开、原实例重放和恢复均报 `INTEGRITY_FAILURE`，不读外部副本、不补发、不改库。
 
 测试还覆盖同一毫秒内连续发放、仍占槽或已隔离的请求之后出现更晚发放、两条记录同时阻止发放。详见[串行发放历史](R2_CONTRACT.md#串行发放历史)。
 
+### 同一修订内更换批准
+
+同一目标先用批准 A 发放请求，随后换成批准 B，再发放第二个请求。两个请求的配置修订、模型和请求正文可以完全相同。若发放时间相差 1 毫秒，较早的请求却记为 B，较晚的请求记为 A，便与批准顺序矛盾。旧版 R3 在这种情况下可能把已经失效的结果当作当前结果交付。现在 R2 和 R3 均拒绝这组记录，保留原库供核对。
+
+[换批回归](../tests/test_r2_history_integrity.py#L306-L346)还对照了时间相同的情形。两次都正常终结时，仅凭时间无法确认谁先发放。如果按 A、B 的顺序能解释记录，就允许打开。若使用 A 的请求仍占槽或已触发用量隔离，随后便无法再用 B 发放，此时即使两个时间相同也会拒绝。
+
+[切换目标回归](../tests/test_r2_history_integrity.py#L348-L383)覆盖原目标配置变化后又恢复的情况。等待中的请求仍可按原批准发放。若该批准在原配置恢复前已撤销，且先前的发放顺序排除了更早的机会，就报 `INTEGRITY_FAILURE`。判断只使用已保存的控制顺序、配置和发放记录，不补造精确时序。
+
 ## R3 内容确认与业务读取
 
 [宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L360-L371)。
 
-**确认前**，[`status`](../src/infra_model_runtime/model.py#L465-L481) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
+**确认前**，[`status`](../src/infra_model_runtime/model.py#L478-L494) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
 
 **重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L103-L138)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
 

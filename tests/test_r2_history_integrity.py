@@ -211,7 +211,8 @@ class SerialDispatchHistoryTests(ReplayStore):
         sent = send.call_count
         with patch.object(self.port, 'read', side_effect=AssertionError('external read')):
             for op in (self.reopen, lambda: runtime.run('example', 'job'),
-                       lambda: runtime.recover('example', 'job')):
+                       lambda: runtime.recover('example', 'job'),
+                       lambda: runtime.read_result('example', 'job')):
                 with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
                     op()
                 self.assertEqual(send.call_count, sent)
@@ -301,6 +302,85 @@ class SerialDispatchHistoryTests(ReplayStore):
                     with closing(sqlite3.connect(self.path)) as db, db:
                         db.execute("UPDATE rt_calls SET body=?,digest=? WHERE request_id='job'", pending)
                     self.rejects_inconsistent_history(runtime, send)
+
+    def test_dispatch_must_fit_the_original_approval_order(self):
+        for hosted in (False, True):
+            for outcome in ('ok', 'unknown', 'quarantined', 'tie'):
+                with self.subTest(hosted=hosted, outcome=outcome):
+                    runtime = self.setup_store(hosted)
+                    now = self.job.deadline_ms - 30000
+                    # The newer job sorts first by ID. Two completed calls in
+                    # one millisecond cannot be ordered by that ID or by time.
+                    newer = replace(self.job, request_id='a')
+                    later = dict(unknown=response(id=None), quarantined=response(output=33))
+                    with patch.object(transport, 'invoke', side_effect=[
+                            (self.meta, response(text='{"first":1}')),
+                            (self.meta, later.get(outcome, response()))]) as send:
+                        with patch.object(time, 'time_ns', return_value=now * 1000000):
+                            runtime.run('example', 'job')
+                        runtime.approve('new', 'openai', account='synthetic',
+                                        service_revision='second', capability_contract=CONTRACT)
+                        runtime.submit(newer)
+                        with patch.object(time, 'time_ns', return_value=(now + int(outcome == 'ok')) * 1000000):
+                            runtime.run('example', 'a')
+                        reopened = self.reopen()
+                        before = reopened.budget()
+                        if hosted:
+                            with self.assertRaisesRegex(RuntimeFailure, 'STALE'):
+                                reopened.read_result('example', 'job')
+                        self.assertEqual(reopened.read_result('example', 'job', history=True), '{"first":1}')
+
+                        # Both approvals match the frozen profile, wire and
+                        # registration revision, but their lifetimes are disjoint.
+                        with closing(sqlite3.connect(self.path)) as db, db:
+                            for rid, approval in (('job', 'new'), ('a', 'approval')):
+                                item = json.loads(db.execute(
+                                    'SELECT body FROM rt_model_jobs WHERE request_id=?', (rid,)).fetchone()[0])
+                                item['approval_id'] = approval
+                                db.execute('UPDATE rt_model_jobs SET body=?,digest=? WHERE request_id=?',
+                                           (encode(item), fingerprint(item), rid))
+                        if outcome == 'tie':
+                            self.assertEqual(self.reopen().budget(), before)
+                        else:
+                            self.rejects_inconsistent_history(runtime, send)
+                        self.assertEqual(send.call_count, 2)
+
+    def test_frozen_profile_must_still_match_at_a_possible_dispatch(self):
+        # Registration freezes a target, not the default at dispatch. A call
+        # can wait until its original profile becomes available again.
+        runtime = self.setup_store(True)
+        cfg = configuration()
+        cfg['active_profile'] = 'local'
+        original = cfg['profiles']['openai']['model']
+        cfg['profiles']['openai']['model'] = 'different'
+        runtime.configure('switch', 1, encoded(cfg))
+        runtime.approve('chat', 'local', account='synthetic', service_revision='fixture',
+                        capability_contract=CONTRACT)
+        runtime.submit(replace(self.job, request_id='chat', allowed_profiles=('local',)))
+        now = self.job.deadline_ms - 30000
+        with patch.object(transport, 'invoke', side_effect=[
+                (self.meta, response('openai_chat')), (self.meta, response())]) as send:
+            with patch.object(time, 'time_ns', return_value=now * 1000000):
+                runtime.run('example', 'chat')
+                with self.assertRaisesRegex(RuntimeFailure, 'STALE'):
+                    runtime.run('example', 'job')
+            # Withdrawing the approval before restoring the profile would
+            # leave no legal position for the later issue.
+            cfg['profiles']['openai']['model'] = original
+            runtime.configure('restore', 2, encoded(cfg))
+            with patch.object(time, 'time_ns', return_value=(now + 1) * 1000000):
+                runtime.run('example', 'job')
+            runtime.revoke('withdraw', 'openai')
+            self.assertEqual(self.reopen().budget().issued_calls, 2)
+            with closing(sqlite3.connect(self.path)) as db, db:
+                for key, sequence in (('restore', 5), ('withdraw', 4)):
+                    data = json.loads(db.execute(
+                        'SELECT body FROM rt_model_controls WHERE id=?', (key,)).fetchone()[0])
+                    data['sequence'] = sequence
+                    db.execute('UPDATE rt_model_controls SET body=?,digest=? WHERE id=?',
+                               (encode(data), fingerprint(data), key))
+            self.rejects_inconsistent_history(runtime, send)
+            self.assertEqual(send.call_count, 2)
 
 
 if __name__=='__main__':unittest.main()
