@@ -44,10 +44,16 @@ missing = ("missing", None, None, None)
 known = ("known", 1, 2, 3)
 invalid = ("invalid", 1, 2, 4)
 named = '{"tool_calls":[]}'
+fn = dict(name="lookup", arguments="{}")
+call = dict(type="function_call", call_id="call_1", **fn)
+tool = dict(type="function", id="call_1", function=fn)
+embedded = json.dumps({"tool_calls": [tool]}, separators=(",", ":"))
 # 预期值与输入独立列出。partial 使用与 valid 完全相同的响应字节。
 cases = [
     ("json", True, "OK", "{}", missing),
     ("named", True, "OK", named, missing),
+    ("embedded", True, "OK", embedded, known),
+    ("embedded_mixed", True, "OUTPUT_INVALID", None, known),
     ("tool", True, "OUTPUT_INVALID", None, missing),
     ("mixed", True, "OUTPUT_INVALID", None, known),
     ("valid", True, "OK", "{}", known),
@@ -56,22 +62,22 @@ cases = [
     ("no_id", True, "OUTCOME_UNKNOWN", None, known),
     ("over", True, "OK", "{}", ("known", 1, 40, 41)),
 ]
-fn = dict(name="lookup", arguments="{}")
-call = dict(type="function_call", call_id="call_1", **fn)
-tool = dict(type="function", id="call_1", function=fn)
 for case, complete, code, text, expected_usage in cases:
     content = named if case == "named" else "{}"
+    if case in ("embedded", "embedded_mixed"):
+        content = embedded
+    mixed = case in ("mixed", "embedded_mixed")
     msg = dict(type="message", role="assistant", status="completed",
                content=[dict(type="output_text", text=content)])
-    outputs = [call] if case == "tool" else [msg, call] if case == "mixed" else [msg]
+    outputs = [call] if case == "tool" else [msg, call] if mixed else [msg]
     resp = dict(object="response", status="completed", output=outputs)
     message = dict(role="assistant", content=None if case == "tool" else content)
-    if case in ("tool", "mixed"):
+    if case == "tool" or mixed:
         message["tool_calls"] = [tool]
     finish = "tool_calls" if case == "tool" else "stop"
     chat = dict(object="chat.completion", choices=[
         dict(index=0, message=message, finish_reason=finish)])
-    if case in ("valid", "mixed", "partial", "bad_total", "no_id", "over"):
+    if mixed or case in ("embedded", "valid", "partial", "bad_total", "no_id", "over"):
         output = 40 if case == "over" else 2
         total = 4 if case == "bad_total" else 1 + output
         resp["usage"] = dict(input_tokens=1, output_tokens=output, total_tokens=total)
@@ -80,12 +86,14 @@ for case, complete, code, text, expected_usage in cases:
         check(adapter, case, data, complete, code, text, expected_usage)
 ```
 
-2026-12-12 在源码 `d2612483272dc77a048835609dbd5ce30b760df4` 上复核。每个条件分别模拟两种协议的 HTTP 200。只验证响应分类，未执行工具或访问服务。
+2026-12-13 在源码 `d2612483272dc77a048835609dbd5ce30b760df4` 上复核。每个条件分别模拟两种协议的 HTTP 200。只验证响应分类，未执行工具或访问服务。
 
 | 条件 | 远端状态与分类 | 业务输出与用量观察 |
 | --- | --- | --- |
 | json | `terminal / OK` | 完整对象，未报告用量 |
-| named | `terminal / OK` | JSON 正文内有名为 `tool_calls` 的普通键。保留原文，未报告用量 |
+| named | `terminal / OK` | JSON 正文内有名为 `tool_calls` 的普通键，值为空数组。保留原文，未报告用量 |
+| embedded | `terminal / OK` | 正文内含非空调用数组、调用 ID、函数名和参数。按普通数据返回，用量为 1、2、3 |
+| embedded_mixed | `terminal / OUTPUT_INVALID` | 与 embedded 正文完全相同，另含协议层调用。拒绝业务输出，仍保留 1、2、3 的用量 |
 | tool | `terminal / OUTPUT_INVALID` | 只有原生调用，无业务输出，未报告用量 |
 | mixed | `terminal / OUTPUT_INVALID` | 合法正文与原生调用同时存在，Chat 仍标为 `stop`。拒绝业务输出，保留 1、2、3 的输入、输出与总量 |
 | valid | `terminal / OK` | 完整对象，用量为 1、2、3 |
@@ -93,6 +101,8 @@ for case, complete, code, text, expected_usage in cases:
 | bad_total | `terminal / OK` | 对象合格，1 + 2 与报告的 4 不符。用量标为 `invalid`，保留三项报告值 |
 | no_id | `unknown / OUTCOME_UNKNOWN` | 捕获完整，缺响应 ID。无输出，仍保留 1、2、3 的用量报告 |
 | over | `terminal / OK` | 对象合格，1、40、41 的用量自洽。分类函数未接收原请求限额 |
+
+只用空数组无法验证这一边界。Chat 对消息层的空 `tool_calls` 也可接受。对照 `embedded` 和 `embedded_mixed`，保持正文、完成标记和用量不动，仅在 Responses 的 `output` 中增加 `function_call`，或在 Chat 的 `message` 上增加非空 `tool_calls`。不要靠扫描正文中的键名判断协议。即使能从正文解析出完整的工具参数，也没有获得执行许可。
 
 [用量解析](../src/infra_model_runtime/protocol.py#L89-L122)与输出分类分开。检查用量标签时也检查每个值及其类型，防止互换输入输出或把未知补零。分类函数返回 `OK` 只说明该层输出合格，不能由此推断结算、可读性或实际采用。示例在 Python 优化模式下也会显式报告偏差。实际请求构造和输入上限另见[协议测试](../tests/test_r2_protocol.py)。
 
@@ -113,6 +123,8 @@ for case, complete, code, text, expected_usage in cases:
 | over | `USAGE_CONTRACT_VIOLATION` | 均不可读 | 40 / 0 | 释放，隔离新发放 |
 
 这里的不可读均为 `read_result` 返回错误 `UNAVAILABLE`。已用为零且仍有预留时，不能断言实际消耗为零。重新打开同一临时库、重放原提交并再次运行原请求后，读回、预算和状态保持一致，传输替身只收到一次调用。上述结果限于所列 R2 条件，宿主接入还要核对自身权限与业务资格。
+
+2026-12-13 另将上面十一种响应分别送入两种适配器的 R2 传输替身。对新增的一对样例，`embedded` 的当前和历史读取均原样返回 JSON 文本，`embedded_mixed` 均返回 `UNAVAILABLE`。两组都计入 2 个输出 token，释放预留和执行槽。重开临时库后，以同一输入重放原登记和运行，读回与预算保持，未再次发送。这里复核的是普通重开，下节的中断检查仍限于表中七种响应。
 
 ### 进程中断后先核对原调用
 
