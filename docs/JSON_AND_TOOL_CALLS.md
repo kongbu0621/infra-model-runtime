@@ -179,9 +179,9 @@ for case, complete, code, text, expected_usage in cases:
 
 ### 进程中断后先核对原调用
 
-[`status`](../src/infra_model_runtime/model.py#L455-L463) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
+[`status`](../src/infra_model_runtime/model.py#L455-L471) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
 
-以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L508-L529)，再核对 `call`、读回和预算。
+以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L516-L537)，再核对 `call`、读回和预算。
 
 | 中断位置 | 新进程恢复前 | 本地恢复后 |
 | --- | --- | --- |
@@ -192,13 +192,13 @@ for case, complete, code, text, expected_usage in cases:
 
 ## R3 内容确认与业务读取
 
-[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L360-L369)。
+[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L360-L371)。
 
-**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L371-L380) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
+**确认前**，[`status`](../src/infra_model_runtime/model.py#L455-L471) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
 
 **重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L103-L138)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
 
-**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L382-L390) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
+**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L373-L381) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
 
 | 响应条件 | 恢复后的状态码 | `usage_status` | `call.usage_final` | 已用 / 仍预留 |
 | --- | --- | --- | --- | --- |
@@ -234,6 +234,12 @@ for case, complete, code, text, expected_usage in cases:
 [两实例接续测试](../tests/test_r3_tool_delivery.py#L373-L425)让第一个实例准备输入或请求正文。第二个实例先发放并捕获完整响应，保存外部副本时中断，随后应用撤回了读权。第一个实例恢复执行时，发现原请求已发放，就按原身份接续响应确认和结算。返回状态仍报 `DENIED`，原始响应和历史结果仍受应用读权约束。
 
 用例分别在两项内容的首次查询和读回时交错。每次均在再次调用 `run` 或 `recover` **之前**核对预算与应用结算记录，避免重试掩盖首次遗漏。样例回包终结且用量完整，此时已用 2、预留 0、占槽 0，应用仅结算一次。没有捕获时仍保留未知占用。
+
+### 回包在恢复检查之后才到达
+
+如果 R3 在检查原请求时尚未捕获响应，`recover` 按该次只读快照返回。另一个实例可能随后捕获甚至已结算响应。此前的返回值只描述检查当时的状态。按原身份再次恢复时，先向绑定的内容端口核对实际响应，再接续结算。
+
+[延迟到达回归](../tests/test_r3_tool_delivery.py#L428-L493)覆盖外部副本待保存、已确认未结算、已确认但缺失、字节不一致和另一实例已结算。已确认的副本缺失或不符时，恢复报 `INTEGRITY_FAILURE`，不从本地暂存补写。核实原副本恢复后再接续，所有场景均只调用一次模型、结算一次。
 
 ## 如果消费者需要原生工具调用
 

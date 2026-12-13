@@ -13,8 +13,8 @@ import secrets
 
 from . import configuration
 from .content import ContentKey
-from .contracts import Budget, RuntimeFailure, Request, encode, fingerprint, identifier, integer, require, restore
-from .model import ModelRuntime, ModelStatus, _ModelStore, _core
+from .contracts import Budget, RuntimeFailure, encode, fingerprint, identifier, integer, require
+from .model import ModelRuntime, _ModelStore, _core
 from .ports import ApplicationPort, LocalTransaction
 from .runtime import Runtime
 
@@ -358,26 +358,17 @@ class HostedModelRuntime(ModelRuntime):
             return call, s._job(db, namespace, request_id)
 
     def recover(self, namespace, request_id):
-        # Recovery is accounting/persistence, so revoked business read access
-        # cannot prevent settlement of an already captured original response.
+        identifier(namespace); identifier(request_id)
         s = self._store
         with s._transaction(('capture-state', namespace, request_id), readonly=True) as db:
             job = s._job(db, namespace, request_id)
-        if job['capture'] is not None:
-            self._content(namespace, request_id, 'response', operation='settle')
-        # Base recover returns status (permission checked) after committing.
+            if job['capture'] is None:
+                # A later capture was not confirmed by this recovery. Do not
+                # observe it in a second transaction without checking content.
+                return self._read_status(db, namespace, request_id, job)
+        # Confirmation and accounting precede the grant check for status.
+        self._content(namespace, request_id, 'response', operation='settle')
         return super().recover(namespace, request_id)
-
-    def status(self, namespace, request_id):
-        call, job = self._snapshot(namespace, request_id)
-        result = None
-        if job['capture'] is not None:
-            raw = ModelRuntime.read_payload(self, namespace, request_id, 'response')
-            result, _ = self._store._observed(job, raw, restore(Request, call['request']))
-        return ModelStatus(self._store._state(call), job['capture'] is not None,
-            None if result is None else result['capture_complete'], None if result is None else result['send_state'],
-            None if result is None else result['remote_state'], None if result is None else result['code'],
-            None if result is None else result['usage']['status'], job['profile']['model'])
 
     def read_payload(self, namespace, request_id, role):
         return self._content(namespace, request_id, role, operation='read')[1]

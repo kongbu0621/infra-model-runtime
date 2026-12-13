@@ -453,10 +453,18 @@ class ModelRuntime:
             return call, s._job(db, namespace, request_id)
 
     def status(self, namespace, request_id):
-        call, job = self._snapshot(namespace, request_id)
+        identifier(namespace); identifier(request_id)
+        s = self._store
+        with s._transaction(('snapshot', namespace, request_id), readonly=True) as db:
+            return self._read_status(db, namespace, request_id, s._job(db, namespace, request_id))
+
+    def _read_status(self, db, namespace, request_id, job):
+        """Classify the local capture in the same snapshot as the call and read grant."""
+        call = self._readable_call(db, namespace, request_id)
         result = None
         if job['capture'] is not None:
-            result, _ = self._store._observed(job, self.read_payload(namespace, request_id, 'response'), restore(Request, call['request']))
+            raw = self._store._payload(db, namespace, request_id, 'response')
+            result, _ = self._store._observed(job, raw, restore(Request, call['request']))
         return ModelStatus(self._store._state(call), job['capture'] is not None,
             None if result is None else result['capture_complete'], None if result is None else result['send_state'],
             None if result is None else result['remote_state'], None if result is None else result['code'],

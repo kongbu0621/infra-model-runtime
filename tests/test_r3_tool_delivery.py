@@ -1,5 +1,5 @@
 """Loopback HTTP through R3 confirmation, accounting and business reads."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -423,3 +423,77 @@ class ContentGrantTests(ReplayStore):
                         self.assertEqual(reopened.read_result(*job), '{"ok":true}')
                         self.assertEqual(send.call_count, 1)
                         self.assertEqual(self.port.writes, 3)
+
+
+class RecoverySnapshotTests(ReplayStore):
+    def test_capture_after_empty_snapshot_must_be_confirmed_on_next_recovery(self):
+        job = 'example', 'job'
+        for phase in ('pending', 'confirmed', 'missing', 'different', 'settled'):
+            with self.subTest(phase=phase):
+                runtime = self.setup_store(True)
+                peer = self.reopen()
+                before = runtime.status(*job)
+                guard, put = self.host.guard, self.port.put_if_absent
+                arrivals, original = [], {}
+
+                def pause_copy(slot, raw):
+                    if slot.role == 'response':
+                        raise OSError('response not yet saved')
+                    put(slot, raw)
+
+                @contextmanager
+                def capture_after_snapshot(path):
+                    with guard(path) as check:
+                        yield check
+                    if arrivals:
+                        return
+                    arrivals.append(phase)
+                    # The first reader has released the coordinator. The peer
+                    # can now capture a response at a later point in time.
+                    if phase == 'pending':
+                        with patch.object(self.port, 'put_if_absent', side_effect=pause_copy), \
+                                self.assertRaisesRegex(OSError, 'response not yet saved'):
+                            peer.run(*job)
+                    elif phase == 'settled':
+                        peer.run(*job)
+                    else:
+                        with patch.object(self.app, 'settle', side_effect=RuntimeFailure('PAUSE')), \
+                                self.assertRaisesRegex(RuntimeFailure, 'PAUSE'):
+                            peer.run(*job)
+                        slot = next(k for k in self.port.data if k.role == 'response')
+                        original[slot] = self.port.data[slot]
+                        if phase == 'missing':
+                            self.port.data.pop(slot)
+                        elif phase == 'different':
+                            self.port.data[slot] = b'changed'
+
+                with patch.object(transport, 'invoke', return_value=(self.meta, response())) as send:
+                    with patch.object(self.host, 'guard', side_effect=capture_after_snapshot):
+                        self.assertEqual(runtime.recover(*job), before)
+                    self.assertEqual(arrivals, [phase])
+                    with closing(sqlite3.connect(self.path)) as db:
+                        self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(),
+                                         (int(phase == 'settled'),))
+                    reopened = self.reopen()
+                    if phase in ('missing', 'different'):
+                        with self.assertRaisesRegex(RuntimeFailure, 'INTEGRITY_FAILURE'):
+                            reopened.recover(*job)
+                        self.assertEqual(reopened.budget().output_reserved, 32)
+                        self.assertEqual(self.port.writes, 3)
+                        self.port.data.update(original)
+                    self.assertEqual(reopened.recover(*job).code, 'OK')
+                    self.assertEqual(reopened.run(*job).code, 'OK')
+                    self.assertEqual(send.call_count, 1)
+                    self.assertEqual(self.port.writes, 3)
+                    budget = reopened.budget()
+                    self.assertEqual((budget.issued_calls, budget.output_used, budget.output_reserved,
+                                      budget.execution_occupied), (1, 2, 0, 0))
+                    with closing(sqlite3.connect(self.path)) as db:
+                        self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))
+
+    def test_recover_checks_identity_before_reading_empty_snapshot(self):
+        runtime = self.setup_store(True)
+        with patch.object(self.host, 'guard', side_effect=AssertionError('unexpected transaction')):
+            for job in (('', 'job'), ('example', None), ('example', 1), ('example', 'x' * 65)):
+                with self.subTest(job=job), self.assertRaisesRegex(RuntimeFailure, 'INVALID_INPUT'):
+                    runtime.recover(*job)
