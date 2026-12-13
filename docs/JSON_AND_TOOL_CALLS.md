@@ -192,13 +192,13 @@ for case, complete, code, text, expected_usage in cases:
 
 ## R3 内容确认与业务读取
 
-[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L338-L347)。
+[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L349-L358)。
 
-**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L349-L358) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
+**确认前**，[`status`](../src/infra_model_runtime/hosted.py#L360-L369) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
 
 **重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L103-L138)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
 
-**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L360-L368) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
+**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L371-L379) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
 
 | 响应条件 | 恢复后的状态码 | `usage_status` | `call.usage_final` | 已用 / 仍预留 |
 | --- | --- | --- | --- | --- |
@@ -222,6 +222,12 @@ for case, complete, code, text, expected_usage in cases:
 [复制和恢复测试](../tests/test_r3_tool_delivery.py#L177-L266)模拟响应第一次保存失败。用户主动复制时，如果应用在查询内容期间撤回读权，本次复制不再发起写入，原调用仍预留 32 个输出 token。随后按原请求恢复，运行库可以保存原响应并结算，返回状态时仍报 `DENIED`。恢复读权后可核对原文，模型只调用一次，应用只结算一次。详见 [R3 的内容确认顺序](R3_HOSTED_CONTRACT.md#正常链及失败接续)。
 
 原响应的历史整数上限只影响解析。[历史兼容测试](../tests/test_r2_json_replay.py#L196-L228)还核对了批准与请求的登记修订。即使响应字节和结算都能重现，若记录指向后续配置修订才产生的批准，也会拒绝打开。可核对的范围见 [R2 合同](R2_CONTRACT.md#响应整数与历史兼容)。
+
+### 取消时还需做哪些工作
+
+[原请求取消测试](../tests/test_r3_tool_delivery.py#L268-L339)分别在输入和请求正文的首次查询、写入完成、读回三个时点取消。发放前，`run` 一旦观察到取消，就停止自动准备。已开始的写入可以完成读回和确认，后续不会再为这次发放复制下一项。此时发放次数和预留均为零。仍有历史读权时，用户可以显式复制原内容。
+
+发放后，在查询待保存的响应时取消，仍须完成原响应保存与结算。测试中模型只调用一次，消耗 2 个输出 token，执行槽和剩余预留均释放。当前读取报 `CANCELLED`，获准的历史读取可以核对原文。只有已确认终结且用量完整的回包才有这里的释放结果。
 
 ## 如果消费者需要原生工具调用
 

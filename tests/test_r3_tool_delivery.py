@@ -264,3 +264,108 @@ class ContentGrantTests(ReplayStore):
             self.assertEqual(self.port.writes, 3)
             with closing(sqlite3.connect(self.path)) as db:
                 self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))
+
+    def test_cancel_during_preparation_stops_new_copies_but_keeps_history(self):
+        job = 'example', 'job'
+        for role in ('input', 'wire'):
+            for phase in ('lookup', 'stored', 'readback'):
+                with self.subTest(role=role, phase=phase):
+                    runtime = self.setup_store(True)
+                    peer = self.reopen()
+                    before = runtime.budget()
+                    read, put = self.port.read, self.port.put_if_absent
+                    events = []
+
+                    def record(slot, action):
+                        events.append((slot.role, action))
+                        if (slot.role, action) == (role, phase):
+                            peer.cancel(*job, 'stop')
+                            events.append((role, 'cancelled'))
+
+                    def lookup(slot):
+                        data = read(slot)
+                        record(slot, 'lookup' if data is None else 'readback')
+                        return data
+
+                    def save(slot, raw):
+                        put(slot, raw)
+                        record(slot, 'stored')
+
+                    with patch.object(self.port, 'read', side_effect=lookup), \
+                            patch.object(self.port, 'put_if_absent', side_effect=save), \
+                            patch.object(transport, 'invoke', side_effect=AssertionError('unexpected send')) as send:
+                        state = runtime.run(*job)
+                        self.assertTrue(state.call.cancelled)
+                        self.assertEqual(self.reopen().run(*job), state)
+                        send.assert_not_called()
+                    after = events[events.index((role, 'cancelled')) + 1:]
+                    # A write already in progress may be read back and confirmed.
+                    self.assertEqual(after, [(role, 'readback')] if phase == 'stored' else [])
+                    self.assertEqual(self.port.writes, int(role == 'wire') + int(phase != 'lookup'))
+                    self.assertEqual(runtime.budget(), before)
+                    for part in ('input', 'wire'):
+                        key = peer.copy_payload(*job, part, self.port)
+                        self.assertEqual(self.port.data[key], peer.read_payload(*job, part))
+                    self.assertEqual(self.port.writes, 2)
+                    self.assertEqual(runtime.budget(), before)
+
+    def test_cancel_during_response_lookup_still_accounts_once(self):
+        runtime = self.setup_store(True)
+        peer = self.reopen()
+        job = 'example', 'job'
+        read = self.port.read
+
+        def cancel_on_response(slot):
+            data = read(slot)
+            if slot.role == 'response' and data is None:
+                peer.cancel(*job, 'stop')
+            return data
+
+        with patch.object(self.port, 'read', side_effect=cancel_on_response), \
+                patch.object(transport, 'invoke', return_value=(self.meta, response())) as send:
+            state = runtime.run(*job)
+            self.assertTrue(state.call.cancelled)
+            self.assertTrue(state.call.terminal)
+            self.assertEqual(self.reopen().run(*job), state)
+            self.assertEqual(send.call_count, 1)
+        self.assertEqual(self.port.writes, 3)
+        with self.assertRaisesRegex(RuntimeFailure, 'CANCELLED'):
+            peer.read_result(*job)
+        self.assertEqual(peer.read_result(*job, history=True), '{"ok":true}')
+        budget = runtime.budget()
+        self.assertEqual((budget.issued_calls, budget.output_used, budget.output_reserved,
+                          budget.execution_occupied), (1, 2, 0, 0))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))
+
+    def test_peer_finishing_during_lookup_stops_redundant_preparation(self):
+        for role in ('input', 'wire'):
+            with self.subTest(role=role):
+                runtime = self.setup_store(True)
+                peer = self.reopen()
+                job = 'example', 'job'
+                read = self.port.read
+                finished, later = [], []
+
+                def lookup(slot):
+                    data = read(slot)
+                    if finished:
+                        later.append(slot.role)
+                    elif slot.role == role and data is None:
+                        # The first handle still holds the earlier absent result.
+                        with patch.object(self.port, 'read', side_effect=read):
+                            finished.append(peer.run(*job))
+                    return data
+
+                with patch.object(self.port, 'read', side_effect=lookup), \
+                        patch.object(transport, 'invoke', return_value=(self.meta, response())) as send:
+                    state = runtime.run(*job)
+                    self.assertEqual(finished, [state])
+                    self.assertEqual(send.call_count, 1)
+                self.assertEqual(state.code, 'OK')
+                self.assertNotIn('input', later)
+                self.assertNotIn('wire', later)
+                self.assertEqual(self.port.writes, 3)
+                self.assertEqual(runtime.budget().issued_calls, 1)
+                with closing(sqlite3.connect(self.path)) as db:
+                    self.assertEqual(db.execute('SELECT settlements FROM app_state').fetchone(), (1,))

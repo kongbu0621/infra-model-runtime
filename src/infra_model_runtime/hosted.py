@@ -266,16 +266,26 @@ class HostedModelRuntime(ModelRuntime):
         instance._store = store
         return instance
 
+    def _content_needed(self, db, namespace, request_id, operation):
+        if operation == 'settle':
+            return True
+        call = self._readable_call(db, namespace, request_id)
+        # Only automatic preparation ends when the original request is no
+        # longer queued. An explicit historical copy has its own read grant.
+        return operation != 'prepare' or not (call['cancelled'] or call['issued'])
+
     def _content(self, namespace, request_id, role, *, operation):
-        """Read confirmed content, copy a payload, or settle an original response."""
+        """Return the confirmed key and bytes, or None if preparation stopped."""
         identifier(namespace); identifier(request_id)
         require(role in ('input', 'wire', 'response'))
-        require(operation in ('read', 'copy') or (operation == 'settle' and role == 'response'))
+        require(operation in ('read', 'copy') or
+                (operation == 'prepare' and role in ('input', 'wire')) or
+                (operation == 'settle' and role == 'response'))
         confirm = operation != 'read'
         s = self._store
         with s._transaction(('content-intent', namespace, request_id, role), readonly=not confirm) as db:
-            if operation != 'settle':
-                self._readable_call(db, namespace, request_id)
+            if not self._content_needed(db, namespace, request_id, operation):
+                return None
             if role == 'response':
                 require(s._job(db, namespace, request_id)['capture'] is not None, 'UNAVAILABLE')
             raw = s._payload(db, namespace, request_id, role)
@@ -303,8 +313,8 @@ class HostedModelRuntime(ModelRuntime):
                 current = s._unpack(db.execute(
                     'SELECT body,digest FROM rt_model_copies WHERE namespace=? AND request_id=? AND role=?',
                     (namespace, request_id, role)).fetchone())
-                if operation != 'settle':
-                    self._readable_call(db, namespace, request_id)
+                if not self._content_needed(db, namespace, request_id, operation):
+                    return None
             require(_binding(s.host, s.content, s.closed_history) == s.binding, 'STALE')
             if not current['verified']:
                 s.content.put_if_absent(key, raw)
@@ -332,7 +342,8 @@ class HostedModelRuntime(ModelRuntime):
             return self.recover(namespace, request_id)
         if not call['cancelled']:
             for role in ('input', 'wire'):
-                self._content(namespace, request_id, role, operation='copy')
+                if self._content(namespace, request_id, role, operation='prepare') is None:
+                    break
         return super().run(namespace, request_id)
 
     def recover(self, namespace, request_id):
