@@ -176,6 +176,65 @@ class LocalTimeoutTests(unittest.TestCase):
                         send.assert_called_once()
                         self.assertEqual(reopened.budget().issued_calls, 1)
 
+    def test_last_commit_check_distinguishes_clock_expiry_and_committed_issue(self):
+        # Use the last checkpoint after the store audit. Simulate the same
+        # delay on the other side of COMMIT to protect the accounting boundary.
+        for stage, elapsed, wall_ms, error in (
+            ('before_commit', 2, 0, 'EXPIRED'),
+            ('before_commit', 0, 2000, 'EXPIRED'),
+            ('before_commit', 0, -1, 'CLOCK_ERROR'),
+            ('before_commit', 1.75, 100, None),
+            ('after_commit', 2, 0, None),
+        ):
+            with self.subTest(stage=stage, elapsed=elapsed, wall_ms=wall_ms), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'db'
+                rt, start = self.pending(path)
+                before = rt.budget()
+                armed = False
+
+                def advance(site):
+                    nonlocal armed
+                    if site == 'before_dispatch_commit':
+                        armed = True
+                    if armed and site == stage:
+                        armed = False
+                        clock.monotonic.return_value += elapsed
+                        clock.time_ns.return_value += wall_ms * 1_000_000
+
+                reply = dict(status=200, complete=True, sent='response_received'), response('openai_chat')
+                with patch.object(transport, 'invoke', return_value=reply) as send:
+                    with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                         patch.object(rt._store, '_checkpoint', side_effect=advance):
+                        clock.monotonic.return_value = 10
+                        clock.time_ns.return_value = start * 1_000_000
+                        if error:
+                            with self.assertRaises(RuntimeFailure) as caught:
+                                rt.run('trial', 'one')
+                            failure = caught.exception
+                            self.assertEqual((failure.code, failure.commit_state, failure.identity),
+                                             (error, 'not_committed', ('issue', 'trial', 'one')))
+                        else:
+                            state = rt.run('trial', 'one')
+                    if stage == 'after_commit':
+                        send.assert_not_called()
+                        self.check_not_sent(path, state)
+                        continue
+                    reopened = ModelRuntime(path)
+                    if error:
+                        self.assertEqual(reopened.budget(), before)
+                        self.assertFalse(reopened.recover('trial', 'one').call.issued)
+                        # Even an unused permit cannot extend the task's absolute deadline.
+                        with patch.object(time, 'time_ns', return_value=(start + 2000) * 1_000_000):
+                            with self.assertRaises(RuntimeFailure) as expired:
+                                reopened.run('trial', 'one')
+                        self.assertEqual(expired.exception.code, 'EXPIRED')
+                        self.assertEqual(reopened.budget(), before)
+                        send.assert_not_called()
+                    else:
+                        self.assertEqual(send.call_args.args[0]['timeout_seconds'], 0.25)
+                        self.assertEqual(reopened.run('trial', 'one').call.outcome, 'ok')
+                        send.assert_called_once()
+
     def test_expired_worker_is_reaped_without_receiving_input(self):
         with tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
             path = Path(tmp) / 'db'

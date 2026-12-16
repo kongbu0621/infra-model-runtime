@@ -90,7 +90,7 @@ class Runtime:
         db.execute("COMMIT")
 
     @contextmanager
-    def _transaction(self, identity, *, readonly=False, initializing=False):
+    def _transaction(self, identity, *, readonly=False, initializing=False, validate_commit=None):
         if self._active:
             self._reentry_violation = True
             raise RuntimeFailure("PORT_REENTRY")
@@ -117,6 +117,11 @@ class Runtime:
             after = self.path.lstat()
             require((before.st_dev, before.st_ino) == (after.st_dev, after.st_ino), "INTEGRITY_FAILURE")
             self._checkpoint("before_commit")
+            # Final local conditions can still reject and roll back both
+            # application and runtime writes. After this boundary, COMMIT
+            # may have succeeded even if the caller receives an error.
+            if validate_commit is not None:
+                validate_commit()
             commit_started = True
             self._commit(db)
             committed = True

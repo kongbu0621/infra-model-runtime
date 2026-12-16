@@ -158,6 +158,40 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(self.content.writes, 3)
         self.assertEqual(len(self.sends), 1)
 
+    def test_expiry_in_final_audit_rolls_back_host_and_permit_together(self):
+        receipt = self.r.submit(self.req)
+        for role in ('input', 'wire'):
+            self.r.copy_payload('example', 'job', role, self.content)
+        before = self.snapshot()
+        budget = self.r.budget()
+
+        def grant(tx, request, state, now_ms):
+            tx.execute("INSERT INTO app_calls VALUES('grant',0)")
+
+        def audit(tx, calls):
+            if any(state.issued for _, state in calls):
+                clock.monotonic.return_value += 3
+
+        with patch.object(self.app, 'issue', side_effect=grant) as issue:
+            with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                 patch.object(self.app, 'audit', side_effect=audit):
+                clock.monotonic.return_value = 10
+                clock.time_ns.return_value = time.time_ns()
+                self.error('EXPIRED', lambda: self.r.run('example', 'job'))
+            issue.assert_called_once()
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse(self.host.active)
+            self.assertFalse(self.sends)
+            self.assertEqual(self.content.writes, 2)
+            self.assertEqual(self.reopen().budget(), budget)
+            self.assertEqual(self.r.submit(self.req), receipt)
+            result = self.r.run('example', 'job')
+            self.assertEqual(result.call.outcome, 'ok')
+            self.assertEqual(self.reopen().run('example', 'job'), result)
+        self.assertEqual(self.r.budget().issued_calls, 1)
+        self.assertEqual(self.content.writes, 3)
+        self.assertEqual(len(self.sends), 1)
+
     def test_unsent_capture_recovers_lost_confirmation_without_another_issue(self):
         start = time.time_ns() // 1_000_000
         self.r.submit(replace(self.req, deadline_ms=start+2000))

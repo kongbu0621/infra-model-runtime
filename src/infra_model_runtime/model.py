@@ -509,12 +509,20 @@ class ModelRuntime:
             return self.status(namespace, request_id)
         secret = _resolve(job['profile']['credential_ref'])
         s = self._store
+        deadline = None
+
+        def validate_dispatch():
+            # An already issued call belongs to its original transaction.
+            # Only a fresh permit depends on this run's remaining window.
+            if deadline is not None:
+                left = deadline.sample()
+                require(left is not None, 'CLOCK_ERROR')
+                require(left > 0, 'EXPIRED')
+
         start = time.monotonic()
-        with s._transaction(('issue', namespace, request_id)) as db:
+        with s._transaction(('issue', namespace, request_id), validate_commit=validate_dispatch) as db:
             call = s._call(db, namespace, request_id);job = s._job(db, namespace, request_id)
-            if call['issued']:
-                issued = False
-            else:
+            if not call['issued']:
                 approval_id, approval = self._approval(db, call['profile']['name'])
                 require(approval_id == job['approval_id'] and approval['profile'] == job['profile'], 'STALE')
                 key = s._data(db, 'rt_model_meta', 1)['key']
@@ -536,9 +544,8 @@ class ModelRuntime:
                 job.update(dispatch_at_ms=now, dispatch_deadline_ms=end_ms)
                 s._save_job(db, namespace, request_id, job)
                 wire = s._payload(db, namespace, request_id, 'wire')
-                issued = True
                 s._checkpoint('before_dispatch_commit')
-        if not issued:
+        if deadline is None:
             return self.recover(namespace, request_id)
         s._checkpoint('after_dispatch')
         remaining = deadline.remaining()

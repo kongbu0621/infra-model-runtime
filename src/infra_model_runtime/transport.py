@@ -180,12 +180,17 @@ class Deadline:
     end_ms: int
 
     def remaining(self):
+        left = self.sample()
+        return 0.0 if left is None else left
+
+    def sample(self) -> float | None:
+        """Return remaining seconds, or None if the wall clock regressed."""
         # Both processes use the same monotonic clock on Linux. A later wall
         # sample can shorten this window but can never grant more time.
         sampled = time.monotonic()
         now = time.time_ns() // 1_000_000
         if now < self.last_ms:
-            return 0.0
+            return None
         self.last_ms = now
         self.end = min(self.end, sampled + (self.end_ms - now) / 1000)
         return self.end - time.monotonic()
