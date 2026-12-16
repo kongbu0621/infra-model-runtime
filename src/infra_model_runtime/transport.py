@@ -193,10 +193,11 @@ class Deadline:
 
 def _child():
     import base64
-    request = json.loads(sys.stdin.buffer.read(131073))
+    limits, payload = sys.stdin.buffer.read(131073).split(b'\n', 1)
+    deadline = Deadline(**json.loads(limits))
+    request = json.loads(payload)
     raw = base64.b64decode(request['wire'], validate=True)
     uri = urlsplit(request['url'])
-    deadline = Deadline(**request['deadline'])
     remaining = deadline.remaining()
     connection = (http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection)(
         uri.hostname, uri.port, timeout=remaining)
@@ -267,28 +268,34 @@ def invoke(profile, suffix, wire, secret):
         timeout = profile['timeout_seconds']
         deadline = Deadline(start + timeout, now, now + int(timeout * 1000))
     not_sent = dict(status=None, complete=False, sent='not_sent'), b''
+    request = encoded(dict(url=profile['base_url'].rstrip('/')+suffix,
+                           wire=base64.b64encode(wire).decode(), secret=secret))
     if deadline.remaining() <= 0:
         return not_sent
-    request = dict(url=profile['base_url'].rstrip('/')+suffix, wire=base64.b64encode(wire).decode(),
-                   secret=secret)
     # Bind the child to this exact package, including unpacked-wheel validation.
     from pathlib import Path
-    package = str(Path(__file__).resolve().parents[1])
     # -m puts the caller's cwd ahead of PYTHONPATH. Isolate Python startup and
     # explicitly load the parent's package; credentials still travel only on stdin.
     bootstrap = ('import sys; sys.path.insert(0, sys.argv[1]); '
                  'from infra_model_runtime.transport import _child; _child()')
-    process = subprocess.Popen([sys.executable,'-I','-B','-c',bootstrap,package], stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
-    output = b''
+    try:
+        package = str(Path(__file__).resolve().parents[1])
+        process = subprocess.Popen([sys.executable,'-I','-B','-c',bootstrap,package], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
+    except (OSError, subprocess.SubprocessError):
+        # Only the subsequent stdin handoff can disclose a request to the worker.
+        # A launch failure cannot have sent it. Never apply this to communicate.
+        return not_sent
     try:
         # Until the first communicate the worker has no request. Do not grant
         # a minimum grace period after expiry, even for an already running child.
         if deadline.remaining() <= 0:
             _stop(process)
             return not_sent
-        payload = encoded(dict(request, deadline=vars(deadline)))
-        remaining = deadline.remaining()
+        # Frame the final wall sample separately from the pre-encoded request.
+        # From here until handoff, only measure elapsed time on the shared clock.
+        payload = encoded(vars(deadline)) + b'\n' + request
+        remaining = deadline.end - time.monotonic()
         if remaining <= 0:
             _stop(process)
             return not_sent

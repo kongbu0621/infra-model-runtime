@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from infra_model_runtime import Generation, HostedModelRuntime, ModelRuntime, RuntimeFailure
@@ -156,8 +157,9 @@ class LocalTimeoutTests(unittest.TestCase):
     def test_worker_rechecks_before_post_and_keeps_response_after_post(self):
         for event in ('expired', 'wall_expired', 'rollback', 'after_post'):
             with self.subTest(event=event), server() as (url, calls):
-                payload = encoded(dict(url=url+'/chat/completions', wire='e30=', secret=None,
-                                       timeout=900, deadline=dict(end=12.0, last_ms=1000, end_ms=3000)))
+                limits = encoded(dict(end=12.0, last_ms=1000, end_ms=3000))
+                request_data = encoded(dict(url=url+'/chat/completions', wire='e30=', secret=None))
+                payload = limits + b'\n' + request_data
                 connection = transport.http.client.HTTPConnection
                 connect, request = connection.connect, connection.request
 
@@ -191,3 +193,81 @@ class LocalTimeoutTests(unittest.TestCase):
                     self.assertEqual(calls, [])
                     self.assertEqual(json.loads(header), dict(sent='not_sent', complete=False, status=None))
                     self.assertEqual(body, b'')
+
+    def test_failed_worker_launch_releases_slot_for_next_request(self):
+        for profile in ('local', 'openai'):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
+                path = Path(tmp) / 'db'
+                cfg = configuration(url)
+                cfg['active_profile'] = profile
+                cfg['profiles'][profile]['timeout_seconds'] = 900
+                rt = ModelRuntime.create(path, encoded(cfg))
+                rt.approve('ok', profile, account='test', service_revision='1', capability_contract=CONTRACT)
+                deadline = time.time_ns() // 1_000_000 + 60_000
+                for name in ('one', 'next'):
+                    rt.submit(Generation('trial', name, 'answer', 'text', (profile,), 64, deadline))
+
+                # Use the actual OS launch path. No process can receive stdin.
+                missing = SimpleNamespace(executable=str(Path(tmp) / 'absent-python'))
+                with patch.object(transport, 'sys', missing):
+                    status = rt.run('trial', 'one')
+                self.assertEqual(calls, [])
+                self.assertEqual((status.remote_state, status.call.outcome), ('not_started', 'error'))
+                self.check_not_sent(path, status)
+                reopened = ModelRuntime(path)
+                self.assertEqual(reopened.run('trial', 'next').call.outcome, 'ok')
+                self.assertEqual(len(calls), 1)
+                budget = reopened.budget()
+                self.assertEqual((budget.issued_calls, budget.input_bytes), (2, len(calls[0][1])))
+
+    def test_lost_worker_reply_after_handoff_keeps_original_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
+            path = Path(tmp) / 'db'
+            rt, _ = self.pending(path, url, ttl=60_000)
+            communicate = subprocess.Popen.communicate
+
+            def lost_reply(proc, *args, **kwargs):
+                result = communicate(proc, *args, **kwargs)
+                if args and args[0]:
+                    raise OSError('reply lost after handoff')
+                return result
+
+            with patch.object(transport.subprocess.Popen, 'communicate', lost_reply):
+                with self.assertRaises(RuntimeFailure) as error:
+                    rt.run('trial', 'one')
+            self.assertEqual((error.exception.code, error.exception.commit_state), ('TRANSPORT_ERROR', 'committed'))
+            self.assertEqual(len(calls), 1)
+            reopened = ModelRuntime(path)
+            status = reopened.run('trial', 'one')
+            self.assertFalse(status.response_captured)
+            self.assertFalse(status.call.terminal)
+            self.assertEqual(len(calls), 1)
+            b = reopened.budget()
+            self.assertEqual((b.issued_calls, b.input_bytes, b.output_reserved, b.execution_occupied),
+                             (1, len(calls[0][1]), 64, 1))
+
+    def test_worker_checks_the_last_parent_sample_after_request_encoding(self):
+        # Keep the worker on the real clock. Move only the parent ahead during
+        # encoding, so a stale sample would allow a POST after clock rollback.
+        for advance in (0, 30, 900):
+            with self.subTest(advance=advance), server() as (url, calls):
+                stamp = time.time_ns()
+
+                def serialize(value):
+                    data = encoded(value)
+                    if 'wire' in value:
+                        clock.time_ns.return_value = stamp + advance * 1_000_000_000
+                    return data
+
+                with patch.object(transport, 'time') as clock, patch.object(transport, 'encoded', serialize):
+                    clock.time_ns.return_value = stamp
+                    clock.monotonic.side_effect = time.monotonic
+                    meta, body = transport.invoke(dict(base_url=url, timeout_seconds=900), '/responses', b'{}', None)
+                if advance:
+                    self.assertEqual(calls, [])
+                    self.assertEqual(meta, dict(sent='not_sent', complete=False, status=None))
+                    self.assertEqual(body, b'')
+                else:
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(meta, dict(sent='response_received', complete=True, status=200))
+                    self.assertEqual(body, response())
