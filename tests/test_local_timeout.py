@@ -133,44 +133,44 @@ class LocalTimeoutTests(unittest.TestCase):
 
     def test_pause_between_clock_reads_counts_elapsed_time_once(self):
         for site in ('entry', 'approved', 'before_dispatch_commit', 'after_dispatch'):
-            with self.subTest(site=site), tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / 'db'
-                rt, start = self.pending(path)
-                elapsed = 0
-                pause = site == 'entry'
+            for pauses in ((1250,), (750, 750), (500, 500, 500), (499, 500, 1000)):
+                with self.subTest(site=site, pauses=pauses), tempfile.TemporaryDirectory() as tmp:
+                    self._check_sampling_pauses(Path(tmp) / 'db', site, pauses)
 
-                def checkpoint(stage):
-                    nonlocal pause
-                    if stage == site:
-                        pause = True
+    def _check_sampling_pauses(self, path, site, pauses):
+        rt, start = self.pending(path)
+        elapsed = 0
+        pending = iter(pauses if site == 'entry' else ())
 
-                approval = rt._approval
+        def checkpoint(stage):
+            nonlocal pending
+            if stage == site:
+                pending = iter(pauses)
 
-                def approve(*args):
-                    result = approval(*args)
-                    checkpoint('approved')
-                    return result
+        approval = rt._approval
 
-                def wall():
-                    nonlocal pause, elapsed
-                    if pause:
-                        # Descheduled just before reading the wall clock.
-                        # Both clocks advance together, leaving 750 ms.
-                        pause = False
-                        elapsed += 1250
-                    return (start + elapsed) * 1_000_000
+        def approve(*args):
+            result = approval(*args)
+            checkpoint('approved')
+            return result
 
-                clock = SimpleNamespace(time_ns=wall, monotonic_ns=lambda: (10000 + elapsed) * 1_000_000)
-                reply = dict(status=200, complete=True, sent='response_received'), response('openai_chat')
-                with patch.object(model, 'time', clock), patch.object(transport, 'time', clock), \
-                     patch.object(rt, '_approval', side_effect=approve), \
-                     patch.object(rt._store, '_checkpoint', side_effect=checkpoint), \
-                     patch.object(transport, 'invoke', return_value=reply) as send:
-                    status = rt.run('trial', 'one')
-                    self.assertEqual(status.call.outcome, 'ok')
-                    self.assertEqual(send.call_args.args[0]['timeout_seconds'], 0.75)
-                    self.assertEqual(ModelRuntime(path).run('trial', 'one'), status)
-                    send.assert_called_once()
+        def wall():
+            nonlocal elapsed
+            elapsed += next(pending, 0)
+            return (start + elapsed) * 1_000_000
+
+        clock = SimpleNamespace(time_ns=wall, monotonic_ns=lambda: (10000 + elapsed) * 1_000_000)
+        reply = dict(status=200, complete=True, sent='response_received'), response('openai_chat')
+        with patch.object(model, 'time', clock), patch.object(transport, 'time', clock), \
+             patch.object(rt, '_approval', side_effect=approve), \
+             patch.object(rt._store, '_checkpoint', side_effect=checkpoint), \
+             patch.object(transport, 'invoke', return_value=reply) as send:
+            status = rt.run('trial', 'one')
+            self.assertEqual(status.call.outcome, 'ok')
+            self.assertEqual(elapsed, sum(pauses))
+            self.assertEqual(send.call_args.args[0]['timeout_seconds'], (2000 - sum(pauses)) / 1000)
+            self.assertEqual(ModelRuntime(path).run('trial', 'one'), status)
+            send.assert_called_once()
 
     def test_clock_refresh_cannot_hide_rollback_or_extend_existing_window(self):
         for gap_ns, first, refreshed, expected in (
@@ -184,10 +184,58 @@ class LocalTimeoutTests(unittest.TestCase):
             with self.subTest(first=first, refreshed=refreshed), patch.object(transport, 'time') as clock:
                 deadline = transport.Deadline(12_000_000_000, 1000, 3000)
                 after = 10_000_000_000 + gap_ns
-                clock.monotonic_ns.side_effect = [10_000_000_000, after, after]
+                clock.monotonic_ns.side_effect = [10_000_000_000, after, after, after]
                 clock.time_ns.side_effect = [first * 1_000_000, refreshed * 1_000_000]
                 self.assertEqual(deadline.sample(), expected)
                 self.assertLessEqual(deadline.end_ns, 12_000_000_000)
+
+    def test_slow_samples_preserve_the_tightest_deadline_and_detect_late_rollback(self):
+        # Three 500 ms gaps. The task expires at wall 3000 ms, and the
+        # original monotonic budget ends 500 ms after the last sample.
+        for walls, expected in (
+            ((1500, 2000, 2500), 0.5),
+            ((1750, 2000, 2500), 0.25),  # first reading tightens the cap
+            ((1500, 2250, 2500), 0.25),  # second reading tightens the cap
+            ((1500, 2000, 2999), 0.001),
+            ((1500, 2000, 3000), 0),
+            ((1500, 2000, 3001), -0.001),
+            ((1500, 2000, 1999), None),
+            ((1000, 1000, 1000), 0.5),
+        ):
+            with self.subTest(walls=walls), patch.object(transport, 'time') as clock:
+                deadline = transport.Deadline(12_000_000_000, 1000, 3000)
+                clock.time_ns.side_effect = [wall * 1_000_000 for wall in (*walls, walls[-1])]
+                clock.monotonic_ns.side_effect = [ms * 1_000_000 for ms in (10000, 10500, 11000, 11500, 11500)]
+                self.assertEqual(deadline.sample(), expected)
+                self.assertLessEqual(deadline.end_ns, 12_000_000_000)
+                self.assertEqual(clock.time_ns.call_count, 3 if expected is None else 4)
+                if expected is not None:
+                    self.assertEqual(deadline.last_ms, walls[-1])
+
+    def test_wall_jump_and_pauses_on_either_side_of_the_read(self):
+        # After a forward jump, pausing after each read leaves every wall
+        # value stale. Pausing before each read includes the same time in
+        # both clocks. The result must agree for both schedules.
+        for before in (False, True):
+            for jump in (0, 499, 500, 501):
+                with self.subTest(before=before, jump=jump):
+                    elapsed = 0
+
+                    def wall():
+                        nonlocal elapsed
+                        if before:
+                            elapsed = min(1500, elapsed + 500)
+                        value = 1000 + jump + elapsed
+                        if not before:
+                            elapsed = min(1500, elapsed + 500)
+                        return value * 1_000_000
+
+                    clock = SimpleNamespace(time_ns=wall, monotonic_ns=lambda: (10000 + elapsed) * 1_000_000)
+                    deadline = transport.Deadline(12_000_000_000, 1000, 3000)
+                    with patch.object(transport, 'time', clock):
+                        left = deadline.sample()
+                    self.assertEqual(left, (2000 - jump - elapsed) / 1000)
+                    self.assertEqual(deadline.last_ms, 1000 + jump + elapsed)
 
     def test_configured_wait_expires_before_issue_without_spending_the_only_call(self):
         for limit in (1, 120, 900):
@@ -359,7 +407,7 @@ class LocalTimeoutTests(unittest.TestCase):
             self.check_not_sent(path, status)
 
     def test_worker_rechecks_before_post_and_keeps_response_after_post(self):
-        for event in ('expired', 'wall_expired', 'rollback', 'after_post'):
+        for event in ('expired', 'wall_expired', 'rollback', 'paused_ok', 'paused_expiry', 'paused_rollback', 'after_post'):
             with self.subTest(event=event), server() as (url, calls):
                 limits = encoded(dict(end_ns=12_000_000_000, last_ms=1000, end_ms=3000))
                 request_data = encoded(dict(url=url+'/chat/completions', wire='e30=', secret=None))
@@ -375,6 +423,22 @@ class LocalTimeoutTests(unittest.TestCase):
                         clock.time_ns.return_value = 3_000_000_000
                     elif event == 'rollback':
                         clock.time_ns.return_value = 999_000_000
+                    elif event.startswith('paused_'):
+                        # Pause after three wall reads just before POST.
+                        # The last reading is current, expired or regressed.
+                        elapsed = 0
+
+                        def wall():
+                            nonlocal elapsed
+                            value = (1000 if event == 'paused_ok' else 1500) + elapsed
+                            if elapsed < 1500:
+                                clock.monotonic_ns.return_value += 500_000_000
+                                elapsed += 500
+                            elif event == 'paused_rollback':
+                                value = 2499
+                            return value * 1_000_000
+
+                        clock.time_ns.side_effect = wall
 
                 def post(conn, *args, **kwargs):
                     request(conn, *args, **kwargs)
@@ -389,7 +453,7 @@ class LocalTimeoutTests(unittest.TestCase):
                     streams.stdout.buffer = BytesIO()
                     transport._child()
                     header, body = streams.stdout.buffer.getvalue().split(b'\n', 1)
-                if event == 'after_post':
+                if event in ('after_post', 'paused_ok'):
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(json.loads(header), dict(sent='response_received', complete=True, status=200))
                     self.assertEqual(body, response('openai_chat'))

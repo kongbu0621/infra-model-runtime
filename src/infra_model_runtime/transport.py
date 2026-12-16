@@ -176,16 +176,28 @@ def _clock_pair(clock, last_ms=None):
     """Pair the wall reading with a nearby monotonic tick, before preflight or I/O."""
     tick = clock.monotonic_ns()
     wall = clock.time_ns() // 1_000_000
-    after = clock.monotonic_ns()
     if last_ms is not None and wall < last_ms:
         return tick, None
-    if after - tick < 1_000_000:
-        return tick, wall
-    # A scheduling pause spanning a whole wall-clock unit could otherwise be
-    # subtracted twice. Refresh once, preserving rollback detection and the
-    # existing monotonic cap. Never spin waiting for a quiet scheduler.
-    refreshed = clock.time_ns() // 1_000_000
-    return after, refreshed if refreshed >= wall else None
+    # A slow wall read may already include the entire scheduling pause.
+    # Its closing tick bounds the implied deadline. Keep the earliest
+    # bound across pauses, expressed relative to the latest wall value.
+    offset = None
+    for _ in range(3):
+        after = clock.monotonic_ns()
+        if after - tick < 1_000_000:
+            break
+        refreshed = clock.time_ns() // 1_000_000
+        if refreshed < wall:
+            return after, None
+        # The refresh also covers a pause *after* a stale wall reading.
+        # Always end with a wall check, even when no close pair was found.
+        bound = after - wall * 1_000_000
+        offset = bound if offset is None else min(offset, bound)
+        tick, wall = after, refreshed
+    if offset is not None:
+        tick = min(tick, offset + wall * 1_000_000)
+    return tick, wall
+
 
 
 @dataclass
