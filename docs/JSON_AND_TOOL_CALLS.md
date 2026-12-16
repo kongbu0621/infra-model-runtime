@@ -208,13 +208,13 @@ for case, complete, code, text, expected_usage in cases:
 
 ## R3 内容确认与业务读取
 
-[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L364-L375)。
+[宿主回环测试](../tests/test_r3_tool_delivery.py)用两种适配器各发出六个合成请求。正文始终是含工具参数的同一段 JSON。内容端口成功写入响应后故意丢失确认回执，随后重开原协调库，按原请求调用 [`recover`](../src/infra_model_runtime/hosted.py#L365-L376)。
 
 **确认前**，[`status`](../src/infra_model_runtime/model.py#L481-L497) 已能从暂存回包报告分类，甚至可以显示 `OK`。此时 `call.observation_revision=0`，执行槽仍占用，已用 0、预留 32。读取原响应报 `CONTENT_PENDING`，当前和历史业务读取均报 `UNAVAILABLE`。
 
 **重开协调库后**，[测试暂时撤销应用读权，再显式恢复原请求](../tests/test_r3_tool_delivery.py#L103-L138)。`recover` 在返回状态时报告 `DENIED`，原响应也不能读取。此时另开数据库连接核对，应用结算记录已提交。恢复读权后再次核对并重放，预算保持不变，每个原请求只触发一次应用结算。只有下表第一行的结算回调收到正文，其余五行的 `observation.output_text` 均为 `None`。收到 `DENIED` 时应按原请求核对，不能据此认定结算已回滚。
 
-**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L380-L385) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
+**读权恢复后**，六种情况都能用 `read_payload(namespace, request_id, "response")` 取回实际捕获的字节。只有第一行能通过 [`read_result`](../src/infra_model_runtime/hosted.py#L381-L386) 交付正文。其余五行即使请求历史结果也返回 `UNAVAILABLE`。
 
 | 响应条件 | 恢复后的状态码 | `usage_status` | `call.usage_final` | 已用 / 仍预留 |
 | --- | --- | --- | --- | --- |
