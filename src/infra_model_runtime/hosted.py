@@ -342,6 +342,10 @@ class HostedModelRuntime(ModelRuntime):
         s = self._store
         with s._transaction(('run-state', namespace, request_id), readonly=True) as db:
             call = s._call(db, namespace, request_id)
+            # A historical target might be readable but ineligible for dispatch.
+            # Refuse it before preparing any external copies.
+            if not call['issued'] and not call['cancelled']:
+                configuration.check_proxy_target(s._job(db, namespace, request_id)['profile'])
         if call['issued']:
             return call, None
         if not call['cancelled']:

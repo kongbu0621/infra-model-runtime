@@ -182,11 +182,11 @@ class _ModelStore(Runtime):
         try:
             meta = self._metadata(db)
             cfg = self._routing(db)
-            require(encode(asdict(_core(configuration.parse(encoded(cfg))))) == encode(meta['config']), 'INTEGRITY_FAILURE')
+            require(encode(asdict(_core(configuration.parse_recorded(encoded(cfg))))) == encode(meta['config']), 'INTEGRITY_FAILURE')
             revisions = [r[0] for r in db.execute('SELECT id FROM rt_model_configs ORDER BY id LIMIT 130')]
             require(revisions == list(range(1, meta['revision']+1)), 'INTEGRITY_FAILURE')
             for revision in revisions:
-                configuration.parse(encoded(self._data(db, 'rt_model_configs', revision)))
+                configuration.parse_recorded(encoded(self._data(db, 'rt_model_configs', revision)))
             control = self._data(db, 'rt_model_meta', 1)
             require(set(control) == {'key', 'approvals'} and type(control['key']) is str and len(control['key']) == 64, 'INTEGRITY_FAILURE')
             configuration.sha256(control['key'])
@@ -203,7 +203,7 @@ class _ModelStore(Runtime):
                 require(encode(core['receipt']) == encode(item['receipt']), 'INTEGRITY_FAILURE')
                 if operation == 'configure':
                     require(set(intent) == {'expected', 'config'}, 'INTEGRITY_FAILURE')
-                    configuration.parse(encoded(intent['config']))
+                    configuration.parse_recorded(encoded(intent['config']))
                     require(core['intent'] == fingerprint(dict(expected=intent['expected'], config=asdict(_core(intent['config'])))), 'INTEGRITY_FAILURE')
                     require(self._data(db, 'rt_model_configs', item['receipt']['revision']) == intent['config'], 'INTEGRITY_FAILURE')
                 elif operation == 'application':
@@ -380,7 +380,7 @@ class ModelRuntime:
 
     def configure(self, control_id, expected_revision, configuration_bytes):
         identifier(control_id);integer(expected_revision, 1)
-        cfg = configuration.parse(configuration_bytes);s = self._store
+        cfg = configuration.parse_recorded(configuration_bytes);s = self._store
         intent = dict(expected=expected_revision, config=cfg)
         with s._transaction(('configure', control_id)) as db:
             row = db.execute('SELECT body,digest FROM rt_model_controls WHERE id=?', (control_id,)).fetchone()
@@ -388,6 +388,7 @@ class ModelRuntime:
                 old = s._unpack(row)
                 require(old['operation'] == 'configure' and old['intent'] == intent, 'CONFLICT')
                 return restore(Receipt, old['receipt'])
+            configuration.check_proxy_targets(cfg)
             receipt = s._configure(db, control_id, expected_revision, _core(cfg))
             s._put(db, 'rt_model_configs', receipt.revision, cfg)
             s._put(db, 'rt_model_controls', control_id, dict(operation='configure', intent=intent, receipt=asdict(receipt), sequence=s._metadata(db)['control_count']))
@@ -430,6 +431,7 @@ class ModelRuntime:
                 require(old['operation'] == operation and old['intent'] == intent, 'CONFLICT')
                 return restore(Receipt, old['receipt'])
             if operation == 'approve':
+                configuration.check_proxy_target(intent['profile'])
                 require(s._routing(db)['profiles'].get(intent['profile_name']) == intent['profile'], 'STALE')
             require(s._control(db, 'application', control_id, signature) is None, 'CONFLICT')
             receipt = Receipt('application', (control_id,), 1, signature)
@@ -446,6 +448,7 @@ class ModelRuntime:
             if db.execute('SELECT 1 FROM rt_calls WHERE namespace=? AND request_id=?', (ns, rid)).fetchone():
                 return s._register(db, request)
             cfg = s._routing(db);profile = cfg['profiles'][cfg['active_profile']]
+            configuration.check_proxy_target(profile)
             approval_id, approval = self._approval(db, cfg['active_profile'])
             require(approval['profile'] == profile, 'STALE')
             _, wire = protocol.prepare(profile, request.input_text, request.output_limit, approval['contract'])
@@ -506,6 +509,7 @@ class ModelRuntime:
             return self.recover(namespace, request_id)
         if call['cancelled']:
             return self.status(namespace, request_id)
+        configuration.check_proxy_target(job['profile'])
         secret = _resolve(job['profile']['credential_ref'])
         s = self._store
         deadline = None

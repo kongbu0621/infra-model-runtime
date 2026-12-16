@@ -120,6 +120,30 @@ def adapter_options(profile, local):
     return options
 
 
+def check_proxy_target(profile):
+    """Only send an unambiguous origin to CONNECT. Never resolve it locally."""
+    if 'http_proxy' not in profile.get('adapter_options', {}):
+        return
+    host = urlsplit(profile['base_url']).hostname
+    # endpoint() already validated the scheme, label syntax and port. Some
+    # numeric spellings look like DNS names there but denote local addresses
+    # to other URL parsers. Keep old direct routes unchanged.
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        numeric = all(re.fullmatch(r'[0-9]+|0x[0-9a-f]+', part) for part in host.split('.'))
+        if numeric or host.endswith('.localhost') or len(host) > 253:
+            fail('Expected an unambiguous remote CONNECT hostname')
+    else:
+        if address.is_unspecified:
+            fail('Expected a remote CONNECT address')
+
+
+def check_proxy_targets(cfg):
+    for profile in cfg['profiles'].values():
+        check_proxy_target(profile)
+
+
 def credential(value):
     if value is None:
         return
@@ -140,7 +164,14 @@ def private(info):
 
 
 def parse(raw):
-    """Capture immutable JSON bytes; reject application policy and unknown fields."""
+    """Validate a new configuration, including inactive targets."""
+    cfg = parse_recorded(raw)
+    check_proxy_targets(cfg)
+    return cfg
+
+
+def parse_recorded(raw):
+    """Validate original snapshots without granting a new action on an old route."""
     cfg = strict_json(raw)
     shape(cfg, 'schema enabled active_profile profiles policy')
     if cfg['schema'] != 'model-runtime-routing-v1' or type(cfg['enabled']) is not bool:

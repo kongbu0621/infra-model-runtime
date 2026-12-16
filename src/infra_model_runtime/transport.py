@@ -318,6 +318,7 @@ def invoke(profile, suffix, wire, secret):
     import base64
     local = config.endpoint(profile['base_url'])
     options = config.adapter_options(profile, local)
+    config.check_proxy_target(profile)
     deadline = profile.get('_deadline')
     if deadline is None:
         start_ns = time.monotonic_ns()

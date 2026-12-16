@@ -115,6 +115,98 @@ class RouteTests(unittest.TestCase):
             with self.assertRaises(RuntimeFailure):
                 verify(encoded(cfg))
 
+    def test_connect_target_classification_and_direct_compatibility(self):
+        proxy = 'http://localhost:2080'
+        domain = '.'.join(['d'*63]*3 + ['d'*61])
+        for runtime in (ModelRuntime, HostedModelRuntime):
+            for adapter in ('openai_chat', 'openai_responses'):
+                for host in ('127.1', '127.0.1', '127.000.0.1', '2130706433', '0x7f000001',
+                             '0177.0.0.1', '0x7f.0.0.1', '127.0.0.256', '0.0.0.0',
+                             'test.LOCALHOST', domain+'a'):
+                    with self.subTest(host=host, adapter=adapter, runtime=runtime):
+                        cfg = routed(proxy, adapter, 'https://'+host+':8443/v1')
+                        cfg['active_profile'] = 'local'
+                        with self.assertRaises(RuntimeFailure) as failure:
+                            runtime.validate_configuration(encoded(cfg))
+                        self.assertEqual(failure.exception.code, 'INVALID_INPUT')
+                        del cfg['profiles']['openai']['adapter_options']['http_proxy']
+                        self.assertEqual(runtime.validate_configuration(encoded(cfg)), encoded(cfg))
+                for host in ('192.0.2.1', 'localhost.example', '127.0.0.1.example', '123.example', domain):
+                    raw = encoded(routed(proxy, adapter, 'https://'+host+'/v1'))
+                    self.assertEqual(runtime.validate_configuration(raw), raw)
+
+    def test_invalid_proxy_edit_does_not_change_approval_or_queued_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp)/'db'
+            cfg = routed('http://localhost:2080')
+            rt = ModelRuntime.create(db, encoded(cfg))
+            rt.approve('ok','openai',account='synthetic',service_revision='1',capability_contract=CONTRACT)
+            req = task()
+            receipt = rt.submit(req)
+            snapshot = rt.configuration(), rt.budget(), rt.read_payload('case','one','wire')
+            bad = routed('http://localhost:2080', url='https://127.1/v1')
+            with self.assertRaises(RuntimeFailure) as failure:
+                rt.configure('edit', 1, encoded(bad))
+            self.assertEqual(failure.exception.code, 'INVALID_INPUT')
+            peer = ModelRuntime(db)
+            self.assertEqual(peer.submit(req), receipt)
+            self.assertEqual((peer.configuration(), peer.budget(), peer.read_payload('case','one','wire')), snapshot)
+            with patch.object(transport, 'invoke', return_value=(
+                    dict(status=200, complete=True, sent='response_received'), response('openai_chat'))) as send:
+                self.assertEqual(peer.run('case','one').code, 'OK')
+                self.assertEqual(peer.run('case','one').code, 'OK')
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0]['base_url'], cfg['profiles']['openai']['base_url'])
+                self.assertEqual(send.call_args.args[2], snapshot[-1])
+
+    def test_previously_recorded_proxy_target_allows_replay_but_no_new_grants(self):
+        # Model the first a4 candidate, which accepted numeric aliases as DNS.
+        from infra_model_runtime import configuration as routing
+        for hosted in (False, True):
+            with self.subTest(hosted=hosted), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp)/'store'
+                good = encoded(routed('http://localhost:2080'))
+                previous = encoded(routed('http://localhost:2080', url='https://127.1/v1'))
+                if hosted:
+                    host = Host()
+                    content = Content(host)
+                    opts = dict(host=host, content=content)
+                    with closing(sqlite3.connect(db)) as conn:
+                        conn.execute('CREATE TABLE materials (text TEXT)')
+                    db.chmod(0o600)
+                    rt = HostedModelRuntime.attach(db, good, ApplicationPort(), **opts)
+                else:
+                    rt = ModelRuntime.create(db, good)
+                approval = dict(account='synthetic', service_revision='1', capability_contract=CONTRACT)
+                request = task()
+                with patch.object(routing, 'check_proxy_target'):
+                    edit = rt.configure('previous', 1, previous)
+                    grant = rt.approve('grant', 'openai', **approval)
+                    receipt = rt.submit(request)
+                peer = HostedModelRuntime(db, ApplicationPort(), **opts) if hosted else ModelRuntime(db)
+                self.assertEqual(peer.configuration(), (2, previous))
+                self.assertEqual(peer.configure('previous', 1, previous), edit)
+                self.assertEqual(peer.approve('grant', 'openai', **approval), grant)
+                self.assertEqual(peer.submit(request), receipt)
+                with patch.object(transport, 'invoke') as send:
+                    for action in (lambda: peer.configure('new', 2, previous),
+                                   lambda: peer.approve('new', 'openai', **approval),
+                                   lambda: peer.submit(replace(request, request_id='new')),
+                                   lambda: peer.run('case', 'one')):
+                        with self.assertRaises(RuntimeFailure) as failure:
+                            action()
+                        self.assertEqual(failure.exception.code, 'INVALID_INPUT')
+                    send.assert_not_called()
+                if hosted:
+                    self.assertEqual(content.writes, 0)
+                self.assertFalse(peer.status('case', 'one').call.issued)
+                self.assertEqual(peer.budget().issued_calls, 0)
+                peer.cancel('case', 'one', 'cancel')
+                peer.configure('fix', 2, good)
+                self.assertEqual(peer.configure('previous', 1, previous), edit)
+                self.assertEqual(peer.configuration(), (3, good))
+                self.assertTrue(peer.run('case', 'one').call.cancelled)
+
     def test_omit_before_charging_and_reject_multiple_choices(self):
         profile = configuration()['profiles']['local']
         for parameter in ('max_tokens', 'max_completion_tokens'):
