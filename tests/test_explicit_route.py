@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from test_r2_http import server
 
 
 @contextmanager
-def tunnel(directory, *, refuse=False):
+def tunnel(directory, *, refuse=False, reply='ok'):
     """Answer CONNECT locally and then serve a synthetic origin on the same socket."""
     cert = Path(directory)/'test.crt'
     key = Path(directory)/'test.key'
@@ -57,9 +58,12 @@ def tunnel(directory, *, refuse=False):
         def do_POST(self):
             body = self.rfile.read(int(self.headers['Content-Length']))
             events.append(('POST', self.path, self.headers['Host'], body))
+            if reply == 'lost':
+                return
             payload = response('openai_responses' if self.path.endswith('/responses') else 'openai_chat')
             self.send_response(200)
-            self.send_header('Content-Length', str(len(payload)))
+            # A parseable JSON object alone does not prove a complete reply.
+            self.send_header('Content-Length', str(len(payload) + int(reply == 'short')))
             self.end_headers()
             self.wfile.write(payload)
 
@@ -274,15 +278,7 @@ class RouteTests(unittest.TestCase):
                         cfg = routed(proxy)
                         policy = cfg['policy']
                         policy.update(max_input_bytes=len(wire)-1, max_payload_bytes=reserve-1)
-                        if hosted:
-                            host = Host()
-                            opts = dict(host=host, content=Content(host))
-                            with closing(sqlite3.connect(db)) as conn:
-                                conn.execute('CREATE TABLE materials (text TEXT)')
-                            db.chmod(0o600)
-                            rt = HostedModelRuntime.attach(db, encoded(cfg), ApplicationPort(), **opts)
-                        else:
-                            rt = ModelRuntime.create(db, encoded(cfg))
+                        rt, reopen, content = route_store(db, cfg, hosted)
                         rt.approve('ok', 'openai', account='synthetic', service_revision='1',
                                    capability_contract=contract)
                         req = replace(task(), input_text=user['content'])
@@ -301,7 +297,7 @@ class RouteTests(unittest.TestCase):
                         self.assertFalse(rt.status('case', 'one').call.issued)
                         policy['max_input_bytes'] += 1
                         rt.configure('budget', 2, encoded(cfg))
-                        peer = HostedModelRuntime(db, ApplicationPort(), **opts) if hosted else ModelRuntime(db)
+                        peer = reopen()
                         self.assertEqual(peer.submit(req), receipt)
                         done = peer.run('case', 'one')
                         self.assertEqual(done.code, 'OK')
@@ -314,7 +310,7 @@ class RouteTests(unittest.TestCase):
                         self.assertEqual((budget.issued_calls, budget.input_bytes, budget.output_used,
                                           budget.output_reserved, budget.execution_occupied), (1, len(wire), 2, 0, 0))
                         if hosted:
-                            self.assertEqual(opts['content'].writes, 3)
+                            self.assertEqual(content.writes, 3)
 
                         # Allow storage for a second, much smaller request. Only
                         # the cumulative byte budget should now block dispatch.
@@ -404,15 +400,7 @@ class RouteTests(unittest.TestCase):
             with self.subTest(hosted=hosted), tempfile.TemporaryDirectory() as tmp:
                 db = Path(tmp)/'state'
                 cfg = routed('http://localhost:7001')
-                if hosted:
-                    host = Host()
-                    opts = dict(host=host, content=Content(host))
-                    with closing(sqlite3.connect(db)) as conn:
-                        conn.execute('CREATE TABLE materials (text TEXT)')
-                    db.chmod(0o600)
-                    rt = HostedModelRuntime.attach(db,encoded(cfg),ApplicationPort(),**opts)
-                else:
-                    rt = ModelRuntime.create(db,encoded(cfg))
+                rt, _, _ = route_store(db, cfg, hosted)
                 rt.approve('ok','openai',account='synthetic',service_revision='1',capability_contract=CONTRACT)
                 request = task()
                 receipt = rt.submit(request)
@@ -431,6 +419,71 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 'STALE')
                 self.assertEqual(rt.submit(request),receipt)
                 self.assertEqual(rt.budget().issued_calls,0)
+
+    def test_incomplete_tunnel_reply_survives_switch_and_reopen(self):
+        def stop_after_capture(stage):
+            if stage == 'after_capture':
+                raise InterruptedError(stage)
+
+        for fault, sent in (('lost', 'maybe_sent'), ('short', 'response_received')):
+            with (tempfile.TemporaryDirectory() as root, tunnel(root, reply=fault) as (proxy, events),
+                  server() as (url, local_calls)):
+                for adapter, hosted in product(('openai_chat', 'openai_responses'), (False, True)):
+                    with (self.subTest(fault=fault, adapter=adapter, hosted=hosted),
+                          tempfile.TemporaryDirectory() as tmp):
+                        events.clear()
+                        cfg = routed(proxy, adapter)
+                        cfg['profiles']['local']['base_url'] = url
+                        rt, reopen, _ = route_store(Path(tmp)/'db', cfg, hosted)
+                        for name in ('openai', 'local'):
+                            rt.approve(name, name, account='synthetic', service_revision='1',
+                                       capability_contract=CONTRACT)
+                        req = task()
+                        receipt = rt.submit(req)
+                        with (patch.object(rt._store, '_checkpoint', side_effect=stop_after_capture),
+                              self.assertRaisesRegex(InterruptedError, '^after_capture$')):
+                            rt.run('case', 'one')
+                        self.assertEqual([e[0] for e in events], ['CONNECT', 'TLS', 'POST'])
+
+                        peer = reopen()
+                        pending = peer.status('case', 'one')
+                        self.assertTrue(pending.response_captured)
+                        self.assertEqual(pending.call.observation_revision, 0)
+                        cfg['active_profile'] = 'local'
+                        peer.configure('switch', 1, encoded(cfg))
+                        state = peer.recover('case', 'one')
+                        self.assertEqual((state.send_state, state.capture_complete, state.remote_state,
+                                          state.code), (sent, False, 'unknown', 'OUTCOME_UNKNOWN'))
+                        self.assertFalse(state.call.terminal)
+                        self.assertEqual(peer.read_payload('case', 'one', 'wire'), events[2][3])
+                        expected = b'' if fault == 'lost' else response(adapter)
+                        self.assertEqual(peer.read_payload('case', 'one', 'response'), expected)
+                        with self.assertRaisesRegex(RuntimeFailure, '^UNAVAILABLE$'):
+                            peer.read_result('case', 'one', history=True)
+                        self.assertEqual(peer.submit(req), receipt)
+                        self.assertEqual(reopen().run('case', 'one'), state)
+
+                        peer.submit(replace(req, request_id='two', allowed_profiles=('local',)))
+                        with self.assertRaisesRegex(RuntimeFailure, '^BUSY$'):
+                            peer.run('case', 'two')
+                        budget = peer.budget()
+                        self.assertEqual((budget.issued_calls, budget.input_bytes, budget.output_used,
+                                          budget.output_reserved, budget.execution_occupied),
+                                         (1, len(events[2][3]), 0, req.output_limit, 1))
+                        self.assertEqual(len(events), 3)
+                        self.assertEqual(local_calls, [])
+
+
+def route_store(db, cfg, hosted):
+    if not hosted:
+        return ModelRuntime.create(db, encoded(cfg)), lambda: ModelRuntime(db), None
+    host = Host()
+    content = Content(host)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute('CREATE TABLE materials (text TEXT)')
+    db.chmod(0o600)
+    rt = HostedModelRuntime.attach(db, encoded(cfg), ApplicationPort(), host=host, content=content)
+    return rt, lambda: HostedModelRuntime(db, ApplicationPort(), host=host, content=content), content
 
 
 def task():
