@@ -18,6 +18,7 @@ from infra_model_runtime import ApplicationPort, Generation, HostedModelRuntime,
 from infra_model_runtime import protocol, transport
 from infra_model_runtime._boundary import encoded
 from r2_fixtures import CONTRACT, configuration, response
+from test_r2_control_recovery import AccountingApp
 from test_r3_hosted import Content, Host
 from test_r2_http import server
 
@@ -174,21 +175,37 @@ class RouteTests(unittest.TestCase):
                     with closing(sqlite3.connect(db)) as conn:
                         conn.execute('CREATE TABLE materials (text TEXT)')
                     db.chmod(0o600)
-                    rt = HostedModelRuntime.attach(db, good, ApplicationPort(), **opts)
+                    rt = HostedModelRuntime.attach(db, good, AccountingApp(), **opts)
                 else:
-                    rt = ModelRuntime.create(db, good)
+                    rt = ModelRuntime.create(db, good, AccountingApp())
                 approval = dict(account='synthetic', service_revision='1', capability_contract=CONTRACT)
                 request = task()
                 with patch.object(routing, 'check_proxy_target'):
                     edit = rt.configure('previous', 1, previous)
                     grant = rt.approve('grant', 'openai', **approval)
                     receipt = rt.submit(request)
-                peer = HostedModelRuntime(db, ApplicationPort(), **opts) if hosted else ModelRuntime(db)
+                app = AccountingApp()
+                peer = HostedModelRuntime(db, app, **opts) if hosted else ModelRuntime(db, app)
                 self.assertEqual(peer.configuration(), (2, previous))
                 self.assertEqual(peer.configure('previous', 1, previous), edit)
                 self.assertEqual(peer.approve('grant', 'openai', **approval), grant)
                 self.assertEqual(peer.submit(request), receipt)
                 with patch.object(transport, 'invoke') as send:
+                    # Losing read permission takes precedence over reporting
+                    # the recorded route. Restoring it still cannot grant a send.
+                    peer.change_application('withdraw', 'read-off',
+                        lambda tx, cmd: tx.execute('UPDATE app_state SET readable=0'))
+                    before = db.read_bytes()
+                    for operation in (peer.status, peer.recover, peer.run):
+                        with self.subTest(operation=operation.__name__), patch.object(
+                                app, 'read', wraps=app.read) as read:
+                            with self.assertRaises(RuntimeFailure) as denied:
+                                operation('case', 'one')
+                            self.assertEqual(denied.exception.code, 'DENIED')
+                            read.assert_called_once()
+                    self.assertEqual(db.read_bytes(), before)
+                    peer.change_application('restore', 'read-on',
+                        lambda tx, cmd: tx.execute('UPDATE app_state SET readable=1'))
                     for action in (lambda: peer.configure('new', 2, previous),
                                    lambda: peer.approve('new', 'openai', **approval),
                                    lambda: peer.submit(replace(request, request_id='new')),
@@ -199,6 +216,13 @@ class RouteTests(unittest.TestCase):
                     send.assert_not_called()
                 if hosted:
                     self.assertEqual(content.writes, 0)
+                    with closing(sqlite3.connect(db)) as conn:
+                        self.assertEqual(conn.execute('SELECT count(*) FROM rt_model_copies').fetchone(), (0,))
+                    # A separate historical copy is still allowed after regrant.
+                    key = peer.copy_payload('case', 'one', 'input', content)
+                    self.assertEqual(content.data[key], request.input_text.encode())
+                    self.assertEqual(peer.read_payload('case', 'one', 'input'), content.data[key])
+                    self.assertEqual(content.writes, 1)
                 self.assertFalse(peer.status('case', 'one').call.issued)
                 self.assertEqual(peer.budget().issued_calls, 0)
                 peer.cancel('case', 'one', 'cancel')
