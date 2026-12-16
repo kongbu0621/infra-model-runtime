@@ -143,7 +143,7 @@ for case, complete, code, text, expected_usage in cases:
 
 ## 从分类结果到应用读取
 
-上段代码只调用 `protocol.interpret`。R2 在[应用原请求限额](../src/infra_model_runtime/model.py#L120-L133)后才确定调用结果，另按[用量观察](../src/infra_model_runtime/runtime.py#L465-L475)更新预留。消费方应通过 `ModelRuntime.status`、`read_result` 和 `budget` 分别核对。
+上段代码只调用 `protocol.interpret`。R2 在[应用原请求限额](../src/infra_model_runtime/model.py#L120-L133)后才确定调用结果，另按[用量观察](../src/infra_model_runtime/runtime.py#L470-L480)更新预留。消费方应通过 `ModelRuntime.status`、`read_result` 和 `budget` 分别核对。
 
 下表记录 R2 已完成本次本地结算后的观察。未终结的调用仍可能需要继续核对。用[串行测试夹具](../tests/test_r2_model.py#L16-L54)分别选择两种适配器，每个场景从空库开始，`output_limit=32`，用传输替身返回相应响应。已用与预留按输出 token 计，不能直接折算货币。两种适配器结果一致。
 
@@ -173,7 +173,7 @@ for case, complete, code, text, expected_usage in cases:
 
 **用量异常不能证明远端已终结。** 最后两行的状态码、已用、预留和隔离都相同，执行槽却不同。缺少响应 ID 时，即使回包带有完成标记，仍需按原请求核对。R2 [优先报告用量异常](../src/infra_model_runtime/model.py#L120-L133)，同时保留已报告的输出用量下界。检查 `status(namespace, request_id)` 返回的 `call.terminal`、`remote_state`、`usage_status` 和 `budget()` 返回的 `execution_occupied`、`quarantined`。
 
-在[双异常回归](../tests/test_r2_model.py#L132-L174)中，重开后重放原请求不会再次发送。另一个请求可以登记，但在[发放检查](../src/infra_model_runtime/runtime.py#L399-L415)中先遇到 `QUARANTINED`。不能据此推断槽位空闲。
+在[双异常回归](../tests/test_r2_model.py#L132-L174)中，重开后重放原请求不会再次发送。另一个请求可以登记，但在[发放检查](../src/infra_model_runtime/runtime.py#L404-L420)中先遇到 `QUARANTINED`。不能据此推断槽位空闲。
 
 两种适配器各 14 个场景，重开前后分别核对当前和历史读取，共 112 次。每个场景重放原登记和运行后，状态、回执与预算保持一致，传输替身只收到一次调用。
 
@@ -181,7 +181,7 @@ for case, complete, code, text, expected_usage in cases:
 
 [`status`](../src/infra_model_runtime/model.py#L478-L494) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
 
-以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L567-L575)，再核对 `call`、读回和预算。
+以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L574-L582)，再核对 `call`、读回和预算。
 
 | 中断位置 | 新进程恢复前 | 本地恢复后 |
 | --- | --- | --- |
