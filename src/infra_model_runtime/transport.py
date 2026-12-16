@@ -236,15 +236,21 @@ def _child():
     request = json.loads(payload)
     raw = base64.b64decode(request['wire'], validate=True)
     uri = urlsplit(request['url'])
-    remaining = deadline.remaining()
-    connection = (http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection)(
-        uri.hostname, uri.port, timeout=remaining)
-    connection.response_class=_Response
+    connection = None
     captured = b''
     status, complete, sent = None, False, 'not_sent'
     try:
+        remaining = deadline.remaining()
         if remaining <= 0:
             raise TimeoutError()
+        factory = http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection
+        connection = factory(uri.hostname, uri.port, timeout=remaining)
+        connection.response_class = _Response
+        # HTTPS setup can load trust roots before connect starts.
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError()
+        connection.timeout = remaining
         connection.connect()  # Parent deadline also covers blocking DNS.
         headers = {'Content-Type':'application/json','Accept':'application/json','Accept-Encoding':'identity','Connection':'close'}
         if request['secret'] is not None:
@@ -289,7 +295,13 @@ def _child():
     except (OSError, ValueError, http.client.HTTPException):
         pass
     finally:
-        connection.close()
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                # The worker exits after reporting. A close error cannot
+                # change whether the POST started or erase a response.
+                pass
     metadata = encoded(dict(status=status, complete=complete, sent=sent))+b'\n'
     sys.stdout.buffer.write(metadata+captured)
     sys.stdout.buffer.flush()

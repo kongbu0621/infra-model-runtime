@@ -482,6 +482,80 @@ class LocalTimeoutTests(unittest.TestCase):
                     self.assertEqual(json.loads(header), dict(sent='not_sent', complete=False, status=None))
                     self.assertEqual(body, b'')
 
+    def worker_receipt(self, scheme):
+        limits = encoded(dict(end_ns=12_000_000_000, last_ms=1000, end_ms=3000))
+        payload = encoded(dict(url=scheme+'://localhost/responses', wire='e30=', secret=None))
+        with patch.object(transport, 'sys') as streams:
+            streams.stdin.buffer = BytesIO(limits + b'\n' + payload)
+            streams.stdout.buffer = BytesIO()
+            transport._child()
+            header, body = streams.stdout.buffer.getvalue().split(b'\n', 1)
+            return json.loads(header), body
+
+    def test_worker_bounds_connection_setup_and_connect_timeout(self):
+        for scheme in ('http', 'https'):
+            for event in ('expired', 'rollback', 'during_mono', 'during_wall', 'during_rollback', 'partial'):
+                with self.subTest(scheme=scheme, event=event), patch.object(transport, 'time') as clock, \
+                     patch.object(transport.http.client, scheme.upper()+'Connection') as factory:
+                    clock.monotonic_ns.return_value = 12_000_000_000 if event == 'expired' else 10_000_000_000
+                    clock.time_ns.return_value = 999_000_000 if event == 'rollback' else 1_000_000_000
+                    conn = factory.return_value
+                    timeouts = []
+
+                    def setup(host, port, timeout):
+                        conn.timeout = timeout
+                        if event == 'during_mono':
+                            clock.monotonic_ns.return_value = 12_000_000_000
+                        elif event == 'during_wall':
+                            clock.time_ns.return_value = 3_000_000_000
+                        elif event == 'during_rollback':
+                            clock.time_ns.return_value = 999_000_000
+                        elif event == 'partial':
+                            clock.monotonic_ns.return_value += 1_250_000_000
+                        return conn
+
+                    def connect():
+                        timeouts.append(conn.timeout)
+                        raise OSError('connect failed')
+
+                    factory.side_effect = setup
+                    conn.connect.side_effect = connect
+                    self.assertEqual(self.worker_receipt(scheme),
+                                     (dict(sent='not_sent', complete=False, status=None), b''))
+                    created = event not in ('expired', 'rollback')
+                    self.assertEqual((factory.call_count, conn.close.call_count), (int(created), int(created)))
+                    self.assertEqual(timeouts, [0.75] if event == 'partial' else [])
+                    conn.request.assert_not_called()
+
+    def test_worker_reports_delivery_despite_setup_or_close_error(self):
+        for scheme in ('http', 'https'):
+            for event in ('setup', 'connect', 'post', 'received'):
+                with self.subTest(scheme=scheme, event=event), patch.object(transport, 'time') as clock, \
+                     patch.object(transport.http.client, scheme.upper()+'Connection') as factory:
+                    clock.monotonic_ns.return_value = 10_000_000_000
+                    clock.time_ns.return_value = 1_000_000_000
+                    conn = factory.return_value
+                    conn.close.side_effect = OSError('close failed')
+                    if event == 'setup':
+                        factory.side_effect = OSError('setup failed')
+                    elif event == 'connect':
+                        conn.connect.side_effect = OSError('connect failed')
+                    elif event == 'post':
+                        conn.request.side_effect = OSError('lost reply')
+                    else:
+                        reply = conn.getresponse.return_value
+                        reply.status = 200
+                        reply.headers.get_all.return_value = []
+                        reply.read1.side_effect = [b'{}', b'']
+                    result = self.worker_receipt(scheme)
+                    if event == 'received':
+                        self.assertEqual(result, (dict(sent='response_received', complete=True, status=200), b'{}'))
+                    else:
+                        sent = 'maybe_sent' if event == 'post' else 'not_sent'
+                        self.assertEqual(result, (dict(sent=sent, complete=False, status=None), b''))
+                    self.assertEqual(conn.close.call_count, int(event != 'setup'))
+                    self.assertEqual(conn.request.call_count, int(event in ('post', 'received')))
+
     def test_failed_worker_launch_releases_slot_for_next_request(self):
         for profile in ('local', 'openai'):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
