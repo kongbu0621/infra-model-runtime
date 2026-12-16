@@ -181,7 +181,7 @@ for case, complete, code, text, expected_usage in cases:
 
 [`status`](../src/infra_model_runtime/model.py#L478-L494) 可以从持久捕获中重新计算分类。在响应已保存、结算尚未提交的窗口，即使看到 `remote_state=terminal` 和 `code=OK`，`call.terminal` 也可能仍为 false。此时不能交付、释放执行槽或把分类结果当成已记账用量。
 
-以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L574-L582)，再核对 `call`、读回和预算。
+以表中 valid 为例，传输替身已返回完整响应。新进程沿原 namespace 和请求 ID 调用 [`recover`](../src/infra_model_runtime/model.py#L576-L584)，再核对 `call`、读回和预算。
 
 | 中断位置 | 新进程恢复前 | 本地恢复后 |
 | --- | --- | --- |
