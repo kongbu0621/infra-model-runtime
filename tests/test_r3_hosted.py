@@ -134,6 +134,30 @@ class HostedTests(unittest.TestCase):
         self.assertFalse(self.sends)
         self.assertEqual(self.reopen().budget().issued_calls, 0)
 
+    def test_expired_issue_wait_preserves_host_copies_and_skips_issue_hook(self):
+        receipt = self.r.submit(self.req)
+        approval = self.r._approval
+
+        def delayed(*args):
+            clock.monotonic.return_value += 3
+            return approval(*args)
+
+        with patch.object(self.app, 'issue', wraps=self.app.issue) as issue:
+            with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                 patch.object(self.r, '_approval', side_effect=delayed):
+                clock.monotonic.return_value = 10
+                clock.time_ns.return_value = time.time_ns()
+                self.error('EXPIRED', lambda: self.r.run('example', 'job'))
+            issue.assert_not_called()
+            self.assertFalse(self.sends)
+            self.assertEqual(self.content.writes, 2)
+            self.assertEqual(self.reopen().budget().issued_calls, 0)
+            self.assertEqual(self.r.submit(self.req), receipt)
+            self.assertEqual(self.r.run('example', 'job').call.outcome, 'ok')
+            issue.assert_called_once()
+        self.assertEqual(self.content.writes, 3)
+        self.assertEqual(len(self.sends), 1)
+
     def test_unsent_capture_recovers_lost_confirmation_without_another_issue(self):
         start = time.time_ns() // 1_000_000
         self.r.submit(replace(self.req, deadline_ms=start+2000))

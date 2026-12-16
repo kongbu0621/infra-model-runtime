@@ -523,10 +523,17 @@ class ModelRuntime:
                 issue_time = time.monotonic()
                 now = time.time_ns() // 1_000_000
                 require(now >= entered_ms, 'CLOCK_ERROR')
-                task_end = entered + (call['request']['deadline_ms'] - entered_ms) / 1000
-                require(issue_time < task_end, 'EXPIRED')
+                # Lock acquisition and snapshot checks consume the configured
+                # wait. Use the same deadline for admission and handoff.
+                task_ms = call['request']['deadline_ms']
+                timeout = job['profile']['timeout_seconds']
+                end_ms = min(task_ms, now + timeout * 1000)
+                end = min(entered + (task_ms - entered_ms) / 1000,
+                          start + timeout, issue_time + (end_ms - now) / 1000)
+                require(issue_time < end, 'EXPIRED')
+                deadline = transport.Deadline(end, now, end_ms)
                 s._issue(db, namespace, request_id, now)
-                job.update(dispatch_at_ms=now, dispatch_deadline_ms=min(call['request']['deadline_ms'], now+job['profile']['timeout_seconds']*1000))
+                job.update(dispatch_at_ms=now, dispatch_deadline_ms=end_ms)
                 s._save_job(db, namespace, request_id, job)
                 wire = s._payload(db, namespace, request_id, 'wire')
                 issued = True
@@ -534,9 +541,6 @@ class ModelRuntime:
         if not issued:
             return self.recover(namespace, request_id)
         s._checkpoint('after_dispatch')
-        end_ms = job['dispatch_deadline_ms']
-        deadline = transport.Deadline(min(task_end, start + job['profile']['timeout_seconds'],
-                                          issue_time + (end_ms - now) / 1000), now, end_ms)
         remaining = deadline.remaining()
         if remaining <= 0:
             meta, raw = dict(status=None, complete=False, sent='not_sent'), b''

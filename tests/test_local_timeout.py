@@ -131,6 +131,51 @@ class LocalTimeoutTests(unittest.TestCase):
                     send.assert_not_called()
                     self.check_not_sent(path, status)
 
+    def test_configured_wait_expires_before_issue_without_spending_the_only_call(self):
+        for limit in (1, 120, 900):
+            for offset in (-0.25, 0, 0.25):
+                with self.subTest(limit=limit, offset=offset), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'db'
+                    cfg = json.loads(self.config('http://localhost', limit))
+                    cfg['policy']['max_calls'] = 1
+                    rt = ModelRuntime.create(path, encoded(cfg))
+                    rt.approve('ok', 'local', account='test', service_revision='1', capability_contract=CONTRACT)
+                    start = time.time_ns() // 1_000_000
+                    req = Generation('trial', 'one', 'answer', 'text', ('local',), 64, start + 1_200_000)
+                    receipt = rt.submit(req)
+                    before = rt.budget()
+                    approval = rt._approval
+
+                    def delayed(*args):
+                        # Time spent acquiring the transaction and validating
+                        # its snapshot, before the one-shot issue decision.
+                        clock.monotonic.return_value += limit + offset
+                        return approval(*args)
+
+                    reply = dict(status=200, complete=True, sent='response_received'), response('openai_chat')
+                    with patch.object(transport, 'invoke', return_value=reply) as send:
+                        with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                             patch.object(rt, '_approval', side_effect=delayed):
+                            clock.time_ns.return_value = start * 1_000_000
+                            clock.monotonic.return_value = 10
+                            if offset < 0:
+                                self.assertEqual(rt.run('trial', 'one').call.outcome, 'ok')
+                                self.assertEqual(send.call_args.args[0]['timeout_seconds'], -offset)
+                            else:
+                                with self.assertRaises(RuntimeFailure) as ex:
+                                    rt.run('trial', 'one')
+                                self.assertEqual((ex.exception.code, ex.exception.commit_state),
+                                                 ('EXPIRED', 'not_committed'))
+                                send.assert_not_called()
+                        reopened = ModelRuntime(path)
+                        self.assertEqual(reopened.submit(req), receipt)
+                        if offset >= 0:
+                            self.assertEqual(reopened.budget(), before)
+                            self.assertFalse(reopened.status('trial', 'one').call.issued)
+                        self.assertEqual(reopened.run('trial', 'one').call.outcome, 'ok')
+                        send.assert_called_once()
+                        self.assertEqual(reopened.budget().issued_calls, 1)
+
     def test_expired_worker_is_reaped_without_receiving_input(self):
         with tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
             path = Path(tmp) / 'db'
