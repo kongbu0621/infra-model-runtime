@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 from ._boundary import InputError, field, integer, encoded
 
 MAX_BYTES = 16384
+MAX_TIMEOUT_SECONDS = 120
+MAX_LOOPBACK_TIMEOUT_SECONDS = 900
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -67,6 +69,7 @@ def strict_json(raw, maximum=MAX_BYTES):
 
 
 def endpoint(value):
+    """Validate the endpoint and return whether its host is loopback."""
     field(value, 'model endpoint', 512)
     if not value.isascii() or any(c.isspace() or ord(c) < 32 for c in value) or '\\' in value:
         fail('Invalid endpoint')
@@ -88,6 +91,7 @@ def endpoint(value):
                 fail('Invalid endpoint hostname')
         if uri.scheme == 'http' and not loopback:
             fail('HTTP is restricted to explicitly configured loopback services')
+        return loopback
     except ValueError as exc:
         raise InputError('INVALID_INPUT', 'Invalid endpoint') from exc
 
@@ -125,7 +129,7 @@ def parse(raw):
         shape(profile, 'adapter base_url model credential_ref capability_profile max_input_bytes max_output_tokens timeout_seconds adapter_options')
         if profile['adapter'] not in ('openai_responses', 'openai_chat'):
             fail()
-        endpoint(profile['base_url'])
+        local = endpoint(profile['base_url'])
         field(profile['model'], 'model identifier', 256)
         if any(ord(c) < 32 for c in profile['model']):
             fail()
@@ -133,7 +137,8 @@ def parse(raw):
         field(profile['capability_profile'], 'capability reference', 128)
         integer(profile['max_input_bytes'], 1, 65536, 'Input byte allowance')
         integer(profile['max_output_tokens'], 1, 2**31-1, 'Output allowance')
-        integer(profile['timeout_seconds'], 1, 120, 'Timeout')
+        integer(profile['timeout_seconds'], 1,
+                MAX_LOOPBACK_TIMEOUT_SECONDS if local else MAX_TIMEOUT_SECONDS, 'Timeout')
         shape(profile['adapter_options'], '')
     if name(cfg['active_profile']) not in profiles:
         fail()

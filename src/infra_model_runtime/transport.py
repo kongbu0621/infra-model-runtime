@@ -1,4 +1,5 @@
 """Bounded subprocess HTTP transport: deadline also covers DNS and slow peers."""
+from dataclasses import dataclass
 import http.client
 import json
 import re
@@ -171,22 +172,93 @@ def _echoes_secret(raw, secret):
     return False
 
 
+def _clock_pair(clock, last_ms=None, *, limits=None):
+    """Bound the wall-to-monotonic conversion without charging a pause twice."""
+    tick = clock.monotonic_ns()
+    offset = None
+    while True:
+        wall = clock.time_ns() // 1_000_000
+        if last_ms is not None and wall < last_ms:
+            return tick, None
+        after = clock.monotonic_ns()
+        wall_ns = wall * 1_000_000
+        if after - tick < 1_000_000:
+            return (tick if offset is None else min(tick, offset + wall_ns)), wall
+
+        # A slow read may already include the entire scheduling pause. Its
+        # closing tick bounds the deadline. Never discard an earlier bound.
+        bound = after - wall_ns
+        if limits is None and offset is not None:
+            # Before preflight we have no task yet. This provisional upper
+            # bound grants nothing. Issue must sample with both limits.
+            return min(offset, bound) + wall_ns, wall
+        offset = bound if offset is None else min(offset, bound)
+        if limits is not None:
+            end_ns, end_ms = limits
+            # Each additional observation costs at least 1 ms of the
+            # original window. Stop even if every wall read is delayed.
+            if after >= min(end_ns, offset + end_ms * 1_000_000):
+                return offset + wall_ns, wall
+        tick, last_ms = after, wall
+
+
+@dataclass
+class Deadline:
+    """Ephemeral limits shared with the local worker, never persisted or sent over HTTP."""
+    end_ns: int
+    last_ms: int
+    end_ms: int
+
+    def monotonic_remaining(self):
+        # Subtract in integer nanoseconds before converting to I/O seconds.
+        return (self.end_ns - time.monotonic_ns()) / 1_000_000_000
+
+    def remaining(self):
+        left = self.sample()
+        return 0.0 if left is None else left
+
+    def sample(self) -> float | None:
+        """Return remaining seconds, or None if the wall clock regressed."""
+        # Both processes use the same monotonic clock on Linux. A later wall
+        # sample can shorten this window but can never grant more time.
+        sampled_ns, now = _clock_pair(time, self.last_ms, limits=(self.end_ns, self.end_ms))
+        if now is None:
+            return None
+        self.last_ms = now
+        self.end_ns = min(self.end_ns, sampled_ns + (self.end_ms - now) * 1_000_000)
+        return self.monotonic_remaining()
+
+
 def _child():
     import base64
-    request = json.loads(sys.stdin.buffer.read(131073))
+    limits, payload = sys.stdin.buffer.read(131073).split(b'\n', 1)
+    deadline = Deadline(**json.loads(limits))
+    request = json.loads(payload)
     raw = base64.b64decode(request['wire'], validate=True)
     uri = urlsplit(request['url'])
-    deadline = time.monotonic()+request['timeout']
-    connection = (http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection)(
-        uri.hostname, uri.port, timeout=request['timeout'])
-    connection.response_class=_Response
+    connection = None
     captured = b''
     status, complete, sent = None, False, 'not_sent'
     try:
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError()
+        factory = http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection
+        connection = factory(uri.hostname, uri.port, timeout=remaining)
+        connection.response_class = _Response
+        # HTTPS setup can load trust roots before connect starts.
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError()
+        connection.timeout = remaining
         connection.connect()  # Parent deadline also covers blocking DNS.
         headers = {'Content-Type':'application/json','Accept':'application/json','Accept-Encoding':'identity','Connection':'close'}
         if request['secret'] is not None:
             headers['Authorization'] = 'Bearer '+request['secret']
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError()
+        connection.sock.settimeout(remaining)
         sent = 'maybe_sent'
         connection.request('POST', uri.path or '/', body=raw, headers=headers)
         response = connection.getresponse()
@@ -206,7 +278,9 @@ def _child():
         body=_ChunkedBody(response.fp) if transfer else response
         # Read one byte beyond the limit to distinguish exact EOF from truncation.
         while len(captured) <= MAX_RESPONSE:
-            remaining = deadline-time.monotonic()
+            # Once sent, retain a real response within the monotonic window.
+            # A wall-clock adjustment cannot retract the POST.
+            remaining = deadline.monotonic_remaining()
             if remaining <= 0:
                 raise TimeoutError()
             if connection.sock is not None:
@@ -221,7 +295,13 @@ def _child():
     except (OSError, ValueError, http.client.HTTPException):
         pass
     finally:
-        connection.close()
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                # The worker exits after reporting. A close error cannot
+                # change whether the POST started or erase a response.
+                pass
     metadata = encoded(dict(status=status, complete=complete, sent=sent))+b'\n'
     sys.stdout.buffer.write(metadata+captured)
     sys.stdout.buffer.flush()
@@ -231,22 +311,50 @@ def invoke(profile, suffix, wire, secret):
     """Exactly one POST. No redirects, ambient proxy, automatic retry or fallback."""
     import base64
     config.endpoint(profile['base_url'])
-    payload = encoded(dict(url=profile['base_url'].rstrip('/')+suffix, wire=base64.b64encode(wire).decode(),
-                           secret=secret, timeout=profile['timeout_seconds']))
+    deadline = profile.get('_deadline')
+    if deadline is None:
+        start_ns = time.monotonic_ns()
+        now = time.time_ns() // 1_000_000
+        timeout = profile['timeout_seconds']
+        deadline = Deadline(start_ns + int(timeout * 1_000_000_000), now, now + int(timeout * 1000))
+    not_sent = dict(status=None, complete=False, sent='not_sent'), b''
+    # Python can report None or an empty path when it cannot locate itself.
+    # No worker has received a request, and a different interpreter is not a fallback.
+    executable = sys.executable
+    if not executable:
+        return not_sent
+    request = encoded(dict(url=profile['base_url'].rstrip('/')+suffix,
+                           wire=base64.b64encode(wire).decode(), secret=secret))
+    if deadline.remaining() <= 0:
+        return not_sent
     # Bind the child to this exact package, including unpacked-wheel validation.
     from pathlib import Path
-    package = str(Path(__file__).resolve().parents[1])
     # -m puts the caller's cwd ahead of PYTHONPATH. Isolate Python startup and
     # explicitly load the parent's package; credentials still travel only on stdin.
     bootstrap = ('import sys; sys.path.insert(0, sys.argv[1]); '
                  'from infra_model_runtime.transport import _child; _child()')
-    deadline = time.monotonic()+profile['timeout_seconds']
-    process = subprocess.Popen([sys.executable,'-I','-B','-c',bootstrap,package], stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
-    output = b''
     try:
-        # communicate enforces an absolute wall deadline, including sending input to the child.
-        output, _ = process.communicate(payload, timeout=max(0.001, deadline-time.monotonic()))
+        package = str(Path(__file__).resolve().parents[1])
+        process = subprocess.Popen([executable,'-I','-B','-c',bootstrap,package], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
+    except (OSError, subprocess.SubprocessError):
+        # Only the subsequent stdin handoff can disclose a request to the worker.
+        # A launch failure cannot have sent it. Never apply this to communicate.
+        return not_sent
+    try:
+        # Until the first communicate the worker has no request. Do not grant
+        # a minimum grace period after expiry, even for an already running child.
+        if deadline.remaining() <= 0:
+            _stop(process)
+            return not_sent
+        # Frame the final wall sample separately from the pre-encoded request.
+        # From here until handoff, only measure elapsed time on the shared clock.
+        payload = encoded(vars(deadline)) + b'\n' + request
+        remaining = deadline.monotonic_remaining()
+        if remaining <= 0:
+            _stop(process)
+            return not_sent
+        output, _ = process.communicate(payload, timeout=remaining)
     except subprocess.TimeoutExpired:
         _stop(process)
         return dict(status=None, complete=False, sent='maybe_sent'), b''

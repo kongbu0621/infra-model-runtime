@@ -1,6 +1,6 @@
 """Hosted transaction atomicity and mandatory content fault recovery."""
 from contextlib import contextmanager, closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from infra_model_runtime import ApplicationPort, CoordinatorHost, Generation, HostedModelRuntime, ModelRuntime, RuntimeFailure, transport
+from infra_model_runtime import ApplicationPort, CoordinatorHost, Generation, HostedModelRuntime, ModelRuntime, RuntimeFailure, model, transport
 from infra_model_runtime._boundary import encoded
 from r2_fixtures import configuration, CONTRACT, response
 
@@ -115,6 +115,130 @@ class HostedTests(unittest.TestCase):
         self.reopen().run('example', 'job')
         self.assertEqual(self.content.writes, writes); self.assertEqual(len(self.sends), 1)
         self.assertEqual(self.r.budget().output_reserved, 0)
+
+    def test_task_expiring_during_host_preflight_is_not_issued(self):
+        start = time.time_ns() // 1_000_000
+        self.r.submit(replace(self.req, deadline_ms=start+2000))
+        put = self.content.put_if_absent
+
+        def slow_copy(key, raw):
+            put(key, raw)
+            if key.role == 'wire':
+                clock.monotonic_ns.return_value += 2_000_000_000
+
+        with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+             patch.object(self.content, 'put_if_absent', side_effect=slow_copy):
+            clock.time_ns.return_value = start*1_000_000
+            clock.monotonic_ns.return_value = 10_000_000_000
+            self.error('EXPIRED', lambda: self.r.run('example', 'job'))
+        self.assertFalse(self.sends)
+        self.assertEqual(self.reopen().budget().issued_calls, 0)
+
+    def test_expired_issue_wait_preserves_host_copies_and_skips_issue_hook(self):
+        self.check_issue_wait(self.r, '_approval')
+
+    def test_expiry_during_budget_check_skips_application_issue(self):
+        # This store has one unissued request. Its input size is read for
+        # admission after approval and content checks, just before the hook.
+        self.check_issue_wait(self.r._store, '_input_size')
+
+    def check_issue_wait(self, owner, method):
+        receipt = self.r.submit(self.req)
+        read = getattr(owner, method)
+
+        def delayed(*args):
+            clock.monotonic_ns.return_value += 3_000_000_000
+            return read(*args)
+
+        with patch.object(self.app, 'issue', wraps=self.app.issue) as issue:
+            with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                 patch.object(owner, method, side_effect=delayed) as slow_read:
+                clock.monotonic_ns.return_value = 10_000_000_000
+                clock.time_ns.return_value = time.time_ns()
+                self.error('EXPIRED', lambda: self.r.run('example', 'job'))
+            slow_read.assert_called_once()
+            issue.assert_not_called()
+            self.assertFalse(self.sends)
+            self.assertFalse(self.host.active)
+            self.assertEqual(self.content.writes, 2)
+            self.assertEqual(self.reopen().budget().issued_calls, 0)
+            self.assertEqual(self.r.submit(self.req), receipt)
+            self.assertEqual(self.r.run('example', 'job').call.outcome, 'ok')
+            issue.assert_called_once()
+        self.assertEqual(self.content.writes, 3)
+        self.assertEqual(len(self.sends), 1)
+
+    def test_expiry_in_final_audit_rolls_back_host_and_permit_together(self):
+        receipt = self.r.submit(self.req)
+        for role in ('input', 'wire'):
+            self.r.copy_payload('example', 'job', role, self.content)
+        before = self.snapshot()
+        budget = self.r.budget()
+
+        def grant(tx, request, state, now_ms):
+            tx.execute("INSERT INTO app_calls VALUES('grant',0)")
+
+        def audit(tx, calls):
+            if any(state.issued for _, state in calls):
+                clock.monotonic_ns.return_value += 3_000_000_000
+
+        with patch.object(self.app, 'issue', side_effect=grant) as issue:
+            with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                 patch.object(self.app, 'audit', side_effect=audit):
+                clock.monotonic_ns.return_value = 10_000_000_000
+                clock.time_ns.return_value = time.time_ns()
+                self.error('EXPIRED', lambda: self.r.run('example', 'job'))
+            issue.assert_called_once()
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse(self.host.active)
+            self.assertFalse(self.sends)
+            self.assertEqual(self.content.writes, 2)
+            self.assertEqual(self.reopen().budget(), budget)
+            self.assertEqual(self.r.submit(self.req), receipt)
+            result = self.r.run('example', 'job')
+            self.assertEqual(result.call.outcome, 'ok')
+            self.assertEqual(self.reopen().run('example', 'job'), result)
+        self.assertEqual(self.r.budget().issued_calls, 1)
+        self.assertEqual(self.content.writes, 3)
+        self.assertEqual(len(self.sends), 1)
+
+    def test_unsent_capture_recovers_lost_confirmation_without_another_issue(self):
+        start = time.time_ns() // 1_000_000
+        self.r.submit(replace(self.req, deadline_ms=start+2000))
+        put = self.content.put_if_absent
+
+        def pause(stage):
+            if stage == 'after_dispatch':
+                clock.monotonic_ns.return_value += 2_000_000_000
+
+        def lost_ack(key, raw):
+            put(key, raw)
+            if key.role == 'response':
+                raise OSError('lost confirmation')
+
+        with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+             patch.object(self.r._store, '_checkpoint', side_effect=pause), \
+             patch.object(self.content, 'put_if_absent', side_effect=lost_ack):
+            clock.time_ns.return_value = start*1_000_000
+            clock.monotonic_ns.return_value = 10_000_000_000
+            with self.assertRaisesRegex(OSError, 'lost confirmation'):
+                self.r.run('example', 'job')
+        self.assertFalse(self.sends)
+        self.assertEqual(self.r.budget().output_reserved, 32)
+        self.assertFalse(self.r.status('example', 'job').call.terminal)
+        writes = self.content.writes
+        with patch.object(self.app, 'settle', wraps=self.app.settle) as settle:
+            state = self.reopen().recover('example', 'job')
+            self.assertEqual(state.send_state, 'not_sent')
+            self.assertTrue(state.call.terminal)
+            self.assertEqual(self.reopen().run('example', 'job'), state)
+            settle.assert_called_once()
+        self.assertEqual(self.r.read_payload('example', 'job', 'response'), b'')
+        self.assertEqual(self.content.writes, writes)
+        self.assertFalse(self.sends)
+        b = self.r.budget()
+        self.assertEqual((b.issued_calls, b.input_bytes, b.output_reserved,
+                          b.output_used, b.execution_occupied), (1, 0, 0, 0, 0))
 
     def test_confirmed_content_loss_never_falls_back_to_sqlite(self):
         self.r.submit(self.req); self.r.run('example', 'job')

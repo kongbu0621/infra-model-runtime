@@ -6,7 +6,9 @@
 
 ## 当前能力
 
-当前源码版本为 **`0.1.0a2`（alpha，公共 API 仍为候选）**。已有 R2 串行调用能力：配置切换、Responses 与 Chat Completions 两类协议的有限非流式 JSON 模式、原请求持久化、预算、取消和本地恢复；R3 提供接入宿主协调 SQLite 的接口及内容确认机制。
+本机回环服务可按配置显式等待至 900 秒，其他端点仍限 120 秒。[原请求截止与接续规则](docs/R2_CONTRACT.md)继续生效。
+
+当前源码版本为 **`0.1.0a3`（alpha，公共 API 仍为候选）**。已有 R2 串行调用能力：配置切换、Responses 与 Chat Completions 两类协议的有限非流式 JSON 模式、原请求持久化、预算、取消和本地恢复；R3 提供接入宿主协调 SQLite 的接口及内容确认机制。
 
 当前运行范围为可信单宿主、本地存储、单槽／单预算池。多模型并发和可选监督仍待实现；质量与成本策略仍是设计候选，严格配置尚未实现推理参数映射。宿主接入、迁移及真实服务使用须按各自范围验收；历史安装记录与当前源码能力分别说明。
 
@@ -264,7 +266,7 @@ flowchart TB
 
 ## 构建与试用
 
-当前源码的包版本为 **`0.1.0a2`**，继续提供 R2 串行接口，并包含 R3 接缝；构建依赖以 [pyproject.toml](pyproject.toml) 为准。[R2 验证](docs/R2_VALIDATION.md)中的 `0.1.0a1` 是历史安装记录，不能用来选择当前构建产物。
+当前源码的包版本为 **`0.1.0a3`**，继续提供 R2 串行接口，并包含 R3 接缝；构建依赖以 [pyproject.toml](pyproject.toml) 为准。[R2 验证](docs/R2_VALIDATION.md)中的 `0.1.0a1` 是历史安装记录，不能用来选择当前构建产物。
 
 先核对当前 checkout 的来源提交，在仓库根目录使用本项目已有独立虚拟环境的 `python`。下列命令构建并替换该环境中的评估安装；业务环境的依赖升级另行处理。每次构建使用新目录，失败立即退出，避免安装残留旧包。同名 alpha 包也强制重装本次准确 wheel；隔离导入后显示版本与模块位置，再运行合成示例。构建阶段需要取得配置中固定的构建依赖，产品安装只使用生成的本地 wheel。
 
@@ -274,8 +276,8 @@ flowchart TB
   runtime_wheel_dir=$(mktemp -d)
   python -m pip wheel --no-deps --wheel-dir "$runtime_wheel_dir" .
   python -m pip install --no-index --no-deps --force-reinstall \
-    "$runtime_wheel_dir/infra_model_runtime-0.1.0a2-py3-none-any.whl"
-  python -I -c 'import importlib.metadata, infra_model_runtime; assert importlib.metadata.version("infra-model-runtime") == "0.1.0a2"; print(importlib.metadata.version("infra-model-runtime")); print(infra_model_runtime.__file__)'
+    "$runtime_wheel_dir/infra_model_runtime-0.1.0a3-py3-none-any.whl"
+  python -I -c 'import importlib.metadata, infra_model_runtime; assert importlib.metadata.version("infra-model-runtime") == "0.1.0a3"; print(importlib.metadata.version("infra-model-runtime")); print(infra_model_runtime.__file__)'
   python -I examples/serial_consumer.py
 )
 ```

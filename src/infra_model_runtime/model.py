@@ -498,39 +498,61 @@ class ModelRuntime:
 
     def run(self, namespace, request_id):
         """Issue once after preflight. A restarted/repeated run only reconciles capture."""
+        # Anchor the remaining task window before host preflight. The service
+        # timeout still starts at the issue transaction, not at registration.
+        entered_ns, entered_ms = transport._clock_pair(time)
         call, job = self._prepare_run(namespace, request_id)
         if call['issued']:
             return self.recover(namespace, request_id)
         if call['cancelled']:
             return self.status(namespace, request_id)
         secret = _resolve(job['profile']['credential_ref'])
-        s = self._store;start = time.monotonic();now = time.time_ns() // 1000000
-        with s._transaction(('issue', namespace, request_id)) as db:
+        s = self._store
+        deadline = None
+
+        def validate_dispatch():
+            # An already issued call belongs to its original transaction.
+            # Only a fresh permit depends on this run's remaining window.
+            if deadline is not None:
+                left = deadline.sample()
+                require(left is not None, 'CLOCK_ERROR')
+                require(left > 0, 'EXPIRED')
+
+        start_ns = time.monotonic_ns()
+        with s._transaction(('issue', namespace, request_id), validate_commit=validate_dispatch) as db:
             call = s._call(db, namespace, request_id);job = s._job(db, namespace, request_id)
-            if call['issued']:
-                issued = False
-            else:
+            if not call['issued']:
                 approval_id, approval = self._approval(db, call['profile']['name'])
                 require(approval_id == job['approval_id'] and approval['profile'] == job['profile'], 'STALE')
                 key = s._data(db, 'rt_model_meta', 1)['key']
                 require(hmac.compare_digest(_tag(key, secret), approval['secret_tag']), 'CREDENTIAL_CHANGED')
                 # Reuse the one-shot grant and budget transaction, including app revalidation.
-                now = time.time_ns() // 1000000
-                s._issue(db, namespace, request_id, now)
-                job.update(dispatch_at_ms=now, dispatch_deadline_ms=min(call['request']['deadline_ms'], now+job['profile']['timeout_seconds']*1000))
+                # Charge preflight to the task and lock acquisition to the
+                # configured wait. Sampling cannot restart either window.
+                require(entered_ms is not None, 'CLOCK_ERROR')
+                task_ms = call['request']['deadline_ms']
+                timeout = job['profile']['timeout_seconds']
+                cap_ns = min(entered_ns + (task_ms - entered_ms) * 1_000_000,
+                             start_ns + timeout * 1_000_000_000)
+                issue_ns, now = transport._clock_pair(time, entered_ms, limits=(cap_ns, task_ms))
+                require(now is not None, 'CLOCK_ERROR')
+                end_ms = min(task_ms, now + timeout * 1000)
+                end_ns = min(cap_ns, issue_ns + (end_ms - now) * 1_000_000)
+                require(time.monotonic_ns() < end_ns, 'EXPIRED')
+                deadline = transport.Deadline(end_ns, now, end_ms)
+                s._issue(db, namespace, request_id, now, validate_issue=validate_dispatch)
+                job.update(dispatch_at_ms=now, dispatch_deadline_ms=end_ms)
                 s._save_job(db, namespace, request_id, job)
                 wire = s._payload(db, namespace, request_id, 'wire')
-                issued = True
                 s._checkpoint('before_dispatch_commit')
-        if not issued:
+        if deadline is None:
             return self.recover(namespace, request_id)
         s._checkpoint('after_dispatch')
-        current = time.time_ns() // 1000000
-        remaining = min((job['dispatch_deadline_ms']-current)/1000, job['profile']['timeout_seconds']-(time.monotonic()-start))
-        if current < now or remaining <= 0:
+        remaining = deadline.remaining()
+        if remaining <= 0:
             meta, raw = dict(status=None, complete=False, sent='not_sent'), b''
         else:
-            target = dict(job['profile'], timeout_seconds=remaining)
+            target = dict(job['profile'], timeout_seconds=remaining, _deadline=deadline)
             suffix = '/responses' if target['adapter'] == 'openai_responses' else '/chat/completions'
             try:
                 meta, raw = transport.invoke(target, suffix, wire, secret)
