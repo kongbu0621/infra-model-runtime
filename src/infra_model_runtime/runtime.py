@@ -401,7 +401,7 @@ class Runtime:
         with self._transaction(("issue", namespace, request_id)) as db:
             return self._issue(db, namespace, request_id, now_ms)
 
-    def _issue(self, db, namespace, request_id, now_ms):
+    def _issue(self, db, namespace, request_id, now_ms, *, validate_issue=None):
         identifier(namespace); identifier(request_id)
         integer(now_ms, 1, 253402300799999)
         call = self._call(db, namespace, request_id)
@@ -421,6 +421,9 @@ class Runtime:
         require(budget.issued_calls + 1 <= config.call_limit and
             budget.input_bytes + self._input_size(db, call) <= config.input_byte_limit and
             budget.output_used + budget.output_reserved + request.output_limit <= config.output_unit_limit, "LIMIT")
+        # Host confirmations and budget reads can consume the remaining wait.
+        if validate_issue is not None:
+            validate_issue()
         self._hook(db, "issue", request, self._state(call), now_ms)
         token = secrets.token_hex(16)
         call.update(issued=True, output_reserved=request.output_limit, permit_digest=fingerprint(token))

@@ -172,6 +172,22 @@ def _echoes_secret(raw, secret):
     return False
 
 
+def _clock_pair(clock, last_ms=None):
+    """Pair the wall reading with a nearby monotonic tick, before preflight or I/O."""
+    tick = clock.monotonic_ns()
+    wall = clock.time_ns() // 1_000_000
+    after = clock.monotonic_ns()
+    if last_ms is not None and wall < last_ms:
+        return tick, None
+    if after - tick < 1_000_000:
+        return tick, wall
+    # A scheduling pause spanning a whole wall-clock unit could otherwise be
+    # subtracted twice. Refresh once, preserving rollback detection and the
+    # existing monotonic cap. Never spin waiting for a quiet scheduler.
+    refreshed = clock.time_ns() // 1_000_000
+    return after, refreshed if refreshed >= wall else None
+
+
 @dataclass
 class Deadline:
     """Ephemeral limits shared with the local worker, never persisted or sent over HTTP."""
@@ -191,9 +207,8 @@ class Deadline:
         """Return remaining seconds, or None if the wall clock regressed."""
         # Both processes use the same monotonic clock on Linux. A later wall
         # sample can shorten this window but can never grant more time.
-        sampled_ns = time.monotonic_ns()
-        now = time.time_ns() // 1_000_000
-        if now < self.last_ms:
+        sampled_ns, now = _clock_pair(time, self.last_ms)
+        if now is None:
             return None
         self.last_ms = now
         self.end_ns = min(self.end_ns, sampled_ns + (self.end_ms - now) * 1_000_000)

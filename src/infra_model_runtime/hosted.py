@@ -187,10 +187,10 @@ class _HostedStore(_ModelStore):
         item = self._unpack(row)
         require(item['target'] == self.binding['content'] and item['verified'], 'CONTENT_PENDING')
 
-    def _issue(self, db, namespace, request_id, now_ms):
+    def _issue(self, db, namespace, request_id, now_ms, *, validate_issue=None):
         for role in ('input', 'wire'):
             self._confirmed(db, namespace, request_id, role)
-        return super()._issue(db, namespace, request_id, now_ms)
+        return super()._issue(db, namespace, request_id, now_ms, validate_issue=validate_issue)
 
     def _observe(self, db, namespace, request_id, observation):
         self._confirmed(db, namespace, request_id, 'response')

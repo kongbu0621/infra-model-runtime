@@ -131,6 +131,64 @@ class LocalTimeoutTests(unittest.TestCase):
                     send.assert_not_called()
                     self.check_not_sent(path, status)
 
+    def test_pause_between_clock_reads_counts_elapsed_time_once(self):
+        for site in ('entry', 'approved', 'before_dispatch_commit', 'after_dispatch'):
+            with self.subTest(site=site), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'db'
+                rt, start = self.pending(path)
+                elapsed = 0
+                pause = site == 'entry'
+
+                def checkpoint(stage):
+                    nonlocal pause
+                    if stage == site:
+                        pause = True
+
+                approval = rt._approval
+
+                def approve(*args):
+                    result = approval(*args)
+                    checkpoint('approved')
+                    return result
+
+                def wall():
+                    nonlocal pause, elapsed
+                    if pause:
+                        # Descheduled just before reading the wall clock.
+                        # Both clocks advance together, leaving 750 ms.
+                        pause = False
+                        elapsed += 1250
+                    return (start + elapsed) * 1_000_000
+
+                clock = SimpleNamespace(time_ns=wall, monotonic_ns=lambda: (10000 + elapsed) * 1_000_000)
+                reply = dict(status=200, complete=True, sent='response_received'), response('openai_chat')
+                with patch.object(model, 'time', clock), patch.object(transport, 'time', clock), \
+                     patch.object(rt, '_approval', side_effect=approve), \
+                     patch.object(rt._store, '_checkpoint', side_effect=checkpoint), \
+                     patch.object(transport, 'invoke', return_value=reply) as send:
+                    status = rt.run('trial', 'one')
+                    self.assertEqual(status.call.outcome, 'ok')
+                    self.assertEqual(send.call_args.args[0]['timeout_seconds'], 0.75)
+                    self.assertEqual(ModelRuntime(path).run('trial', 'one'), status)
+                    send.assert_called_once()
+
+    def test_clock_refresh_cannot_hide_rollback_or_extend_existing_window(self):
+        for gap_ns, first, refreshed, expected in (
+            (1_000_000, 1001, 1001, 1.999),
+            (1_250_000_000, 999, 2250, None),
+            (1_250_000_000, 2250, 2249, None),
+            (1_250_000_000, 2250, 3000, 0),
+            (1_250_000_000, 1100, 1100, 0.75),
+            (1_250_000_000, 2250, 2750, 0.25),
+        ):
+            with self.subTest(first=first, refreshed=refreshed), patch.object(transport, 'time') as clock:
+                deadline = transport.Deadline(12_000_000_000, 1000, 3000)
+                after = 10_000_000_000 + gap_ns
+                clock.monotonic_ns.side_effect = [10_000_000_000, after, after]
+                clock.time_ns.side_effect = [first * 1_000_000, refreshed * 1_000_000]
+                self.assertEqual(deadline.sample(), expected)
+                self.assertLessEqual(deadline.end_ns, 12_000_000_000)
+
     def test_configured_wait_expires_before_issue_without_spending_the_only_call(self):
         for limit in (1, 120, 900):
             for offset in (-0.25, 0, 0.25):

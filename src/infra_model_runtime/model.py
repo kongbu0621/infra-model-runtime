@@ -500,8 +500,7 @@ class ModelRuntime:
         """Issue once after preflight. A restarted/repeated run only reconciles capture."""
         # Anchor the remaining task window before host preflight. The service
         # timeout still starts at the issue transaction, not at registration.
-        entered_ns = time.monotonic_ns()
-        entered_ms = time.time_ns() // 1_000_000
+        entered_ns, entered_ms = transport._clock_pair(time)
         call, job = self._prepare_run(namespace, request_id)
         if call['issued']:
             return self.recover(namespace, request_id)
@@ -528,9 +527,8 @@ class ModelRuntime:
                 key = s._data(db, 'rt_model_meta', 1)['key']
                 require(hmac.compare_digest(_tag(key, secret), approval['secret_tag']), 'CREDENTIAL_CHANGED')
                 # Reuse the one-shot grant and budget transaction, including app revalidation.
-                issue_ns = time.monotonic_ns()
-                now = time.time_ns() // 1_000_000
-                require(now >= entered_ms, 'CLOCK_ERROR')
+                issue_ns, now = transport._clock_pair(time, entered_ms)
+                require(entered_ms is not None and now is not None, 'CLOCK_ERROR')
                 # Lock acquisition and snapshot checks consume the configured
                 # wait. Use the same deadline for admission and handoff.
                 task_ms = call['request']['deadline_ms']
@@ -542,7 +540,7 @@ class ModelRuntime:
                              issue_ns + (end_ms - now) * 1_000_000)
                 require(issue_ns < end_ns, 'EXPIRED')
                 deadline = transport.Deadline(end_ns, now, end_ms)
-                s._issue(db, namespace, request_id, now)
+                s._issue(db, namespace, request_id, now, validate_issue=validate_dispatch)
                 job.update(dispatch_at_ms=now, dispatch_deadline_ms=end_ms)
                 s._save_job(db, namespace, request_id, job)
                 wire = s._payload(db, namespace, request_id, 'wire')

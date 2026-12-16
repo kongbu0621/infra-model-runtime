@@ -135,21 +135,31 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(self.reopen().budget().issued_calls, 0)
 
     def test_expired_issue_wait_preserves_host_copies_and_skips_issue_hook(self):
+        self.check_issue_wait(self.r, '_approval')
+
+    def test_expiry_during_budget_check_skips_application_issue(self):
+        # This store has one unissued request. Its input size is read for
+        # admission after approval and content checks, just before the hook.
+        self.check_issue_wait(self.r._store, '_input_size')
+
+    def check_issue_wait(self, owner, method):
         receipt = self.r.submit(self.req)
-        approval = self.r._approval
+        read = getattr(owner, method)
 
         def delayed(*args):
             clock.monotonic_ns.return_value += 3_000_000_000
-            return approval(*args)
+            return read(*args)
 
         with patch.object(self.app, 'issue', wraps=self.app.issue) as issue:
             with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
-                 patch.object(self.r, '_approval', side_effect=delayed):
+                 patch.object(owner, method, side_effect=delayed) as slow_read:
                 clock.monotonic_ns.return_value = 10_000_000_000
                 clock.time_ns.return_value = time.time_ns()
                 self.error('EXPIRED', lambda: self.r.run('example', 'job'))
+            slow_read.assert_called_once()
             issue.assert_not_called()
             self.assertFalse(self.sends)
+            self.assertFalse(self.host.active)
             self.assertEqual(self.content.writes, 2)
             self.assertEqual(self.reopen().budget().issued_calls, 0)
             self.assertEqual(self.r.submit(self.req), receipt)
