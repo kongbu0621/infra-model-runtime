@@ -98,18 +98,26 @@ class LocalTimeoutTests(unittest.TestCase):
             self.assertEqual(ModelRuntime(path).budget().issued_calls, 0)
 
     def test_short_task_uses_elapsed_time_even_if_wall_clock_lags(self):
-        for elapsed in (1.25, 2, 3):
-            with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
+        for preflight, elapsed in ((0, 1.25), (0, 2), (0, 3), (1, 1.25), (1, 2)):
+            with self.subTest(preflight=preflight, elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / 'db'
                 rt, start = self.pending(path)
-                # A pause during COMMIT consumes the short task's remaining
-                # window, even when only 100 ms have elapsed on the wall clock.
+                # Split elapsed time across preflight and commit. Measuring
+                # only from issue would credit the preflight time back.
+                prepare = rt._prepare_run
+
+                def prepare_run(*args):
+                    result = prepare(*args)
+                    clock.monotonic.return_value += preflight
+                    return result
+
                 def pause(stage):
                     if stage == 'after_dispatch':
                         clock.monotonic.return_value = 10 + elapsed
                         clock.time_ns.return_value = (start + 100)*1_000_000
 
                 with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                     patch.object(rt, '_prepare_run', side_effect=prepare_run), \
                      patch.object(rt._store, '_checkpoint', side_effect=pause), patch.object(transport, 'invoke') as send:
                     clock.monotonic.return_value = 10
                     clock.time_ns.return_value = start*1_000_000
