@@ -253,6 +253,80 @@ class RouteTests(unittest.TestCase):
             self.assertIsNone(result['output_text'])
             self.assertNotEqual(result['code'], 'OK')
 
+    def test_omit_n_at_storage_and_dispatch_limits(self):
+        # Build the expected body independently of prepare(). Count the complete
+        # UTF-8 wire once for dispatch, plus input and response space for storage.
+        with tempfile.TemporaryDirectory() as root, tunnel(root) as (proxy, events):
+            for parameter in ('max_tokens', 'max_completion_tokens'):
+                user = dict(role='user', content='引文😀\r\n"n":1')
+                body = dict(model='fixture-model', stream=False, response_format=dict(type='json_object'),
+                            messages=[dict(role='system', content=protocol.SYSTEM), user])
+                body[parameter] = 64
+                user['content'] += 'x' * (65536 - len(encoded(body)))
+                wire = encoded(body)
+                self.assertEqual(len(wire), 65536)
+                reserve = len(user['content'].encode()) + len(wire) + protocol.MAX_RESPONSE
+                contract = encoded(dict(json.loads(CONTRACT), chat_output_parameter=parameter))
+                for hosted in (False, True):
+                    with self.subTest(parameter=parameter, hosted=hosted), tempfile.TemporaryDirectory() as tmp:
+                        events.clear()
+                        db = Path(tmp)/'db'
+                        cfg = routed(proxy)
+                        policy = cfg['policy']
+                        policy.update(max_input_bytes=len(wire)-1, max_payload_bytes=reserve-1)
+                        if hosted:
+                            host = Host()
+                            opts = dict(host=host, content=Content(host))
+                            with closing(sqlite3.connect(db)) as conn:
+                                conn.execute('CREATE TABLE materials (text TEXT)')
+                            db.chmod(0o600)
+                            rt = HostedModelRuntime.attach(db, encoded(cfg), ApplicationPort(), **opts)
+                        else:
+                            rt = ModelRuntime.create(db, encoded(cfg))
+                        rt.approve('ok', 'openai', account='synthetic', service_revision='1',
+                                   capability_contract=contract)
+                        req = replace(task(), input_text=user['content'])
+                        with self.assertRaisesRegex(RuntimeFailure, '^RESOURCE_LIMIT$'):
+                            rt.submit(replace(req, input_text=req.input_text+'x'))
+                        with self.assertRaisesRegex(RuntimeFailure, '^LIMIT$'):
+                            rt.submit(req)
+                        self.assertFalse(rt.list_calls('case'))
+                        policy['max_payload_bytes'] += 1
+                        rt.configure('capacity', 1, encoded(cfg))
+                        receipt = rt.submit(req)
+                        with self.assertRaisesRegex(RuntimeFailure, '^LIMIT$'):
+                            rt.run('case', 'one')
+                        self.assertEqual(events, [])
+                        self.assertEqual((rt.budget().issued_calls, rt.budget().input_bytes), (0, 0))
+                        self.assertFalse(rt.status('case', 'one').call.issued)
+                        policy['max_input_bytes'] += 1
+                        rt.configure('budget', 2, encoded(cfg))
+                        peer = HostedModelRuntime(db, ApplicationPort(), **opts) if hosted else ModelRuntime(db)
+                        self.assertEqual(peer.submit(req), receipt)
+                        done = peer.run('case', 'one')
+                        self.assertEqual(done.code, 'OK')
+                        self.assertEqual(peer.recover('case', 'one'), done)
+                        self.assertEqual(peer.run('case', 'one'), done)
+                        self.assertEqual(peer.read_payload('case', 'one', 'wire'), wire)
+                        self.assertEqual(len(events), 3)
+                        self.assertEqual(events[-1], ('POST', '/v1/chat/completions', 'provider.invalid:9443', wire))
+                        budget = peer.budget()
+                        self.assertEqual((budget.issued_calls, budget.input_bytes, budget.output_used,
+                                          budget.output_reserved, budget.execution_occupied), (1, len(wire), 2, 0, 0))
+                        if hosted:
+                            self.assertEqual(opts['content'].writes, 3)
+
+                        # Allow storage for a second, much smaller request. Only
+                        # the cumulative byte budget should now block dispatch.
+                        policy['max_payload_bytes'] += reserve
+                        peer.configure('more-space', 3, encoded(cfg))
+                        peer.submit(replace(req, request_id='two', input_text='x'))
+                        with self.assertRaisesRegex(RuntimeFailure, '^LIMIT$'):
+                            peer.run('case', 'two')
+                        self.assertFalse(peer.status('case', 'two').call.issued)
+                        self.assertEqual(peer.budget(), budget)
+                        self.assertEqual(len(events), 3)
+
     def test_origin_tls_and_exact_wire(self):
         with tempfile.TemporaryDirectory() as tmp, tunnel(tmp) as (proxy, events):
             for adapter, dest, authority in [('openai_chat', ':9443', 'provider.invalid:9443'),
