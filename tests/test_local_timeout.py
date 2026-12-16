@@ -366,6 +366,26 @@ class LocalTimeoutTests(unittest.TestCase):
                 budget = reopened.budget()
                 self.assertEqual((budget.issued_calls, budget.input_bytes), (2, len(calls[0][1])))
 
+    def test_unknown_interpreter_path_does_not_attempt_launch_or_hold_slot(self):
+        for executable in (None, ''):
+            with self.subTest(executable=executable), tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
+                path = Path(tmp) / 'db'
+                rt, start = self.pending(path, url, ttl=60_000)
+                rt.submit(Generation('trial', 'next', 'answer', 'text', ('local',), 64, start + 60_000))
+                with patch.object(transport, 'sys', SimpleNamespace(executable=executable)), \
+                     patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as spawn:
+                    status = rt.run('trial', 'one')
+                spawn.assert_not_called()
+                self.assertTrue(status.response_captured)
+                self.assertEqual((status.remote_state, status.call.outcome), ('not_started', 'error'))
+                self.assertEqual(rt.read_payload('trial', 'one', 'response'), b'')
+                self.check_not_sent(path, status)
+                self.assertEqual(calls, [])
+                reopened = ModelRuntime(path)
+                self.assertEqual(reopened.run('trial', 'next').call.outcome, 'ok')
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][1], reopened.read_payload('trial', 'next', 'wire'))
+
     def test_lost_worker_reply_after_handoff_keeps_original_reservation(self):
         with tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
             path = Path(tmp) / 'db'

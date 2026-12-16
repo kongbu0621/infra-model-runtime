@@ -277,6 +277,11 @@ def invoke(profile, suffix, wire, secret):
         timeout = profile['timeout_seconds']
         deadline = Deadline(start_ns + int(timeout * 1_000_000_000), now, now + int(timeout * 1000))
     not_sent = dict(status=None, complete=False, sent='not_sent'), b''
+    # Python can report None or an empty path when it cannot locate itself.
+    # No worker has received a request, and a different interpreter is not a fallback.
+    executable = sys.executable
+    if not executable:
+        return not_sent
     request = encoded(dict(url=profile['base_url'].rstrip('/')+suffix,
                            wire=base64.b64encode(wire).decode(), secret=secret))
     if deadline.remaining() <= 0:
@@ -289,7 +294,7 @@ def invoke(profile, suffix, wire, secret):
                  'from infra_model_runtime.transport import _child; _child()')
     try:
         package = str(Path(__file__).resolve().parents[1])
-        process = subprocess.Popen([sys.executable,'-I','-B','-c',bootstrap,package], stdin=subprocess.PIPE,
+        process = subprocess.Popen([executable,'-I','-B','-c',bootstrap,package], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
     except (OSError, subprocess.SubprocessError):
         # Only the subsequent stdin handoff can disclose a request to the worker.
