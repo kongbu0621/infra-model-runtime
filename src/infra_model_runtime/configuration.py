@@ -96,6 +96,30 @@ def endpoint(value):
         raise InputError('INVALID_INPUT', 'Invalid endpoint') from exc
 
 
+def proxy_address(value):
+    """A local HTTP CONNECT listener with an explicit port, no login or path."""
+    field(value, 'HTTP proxy', 128)
+    if (not re.fullmatch(r'http://(?:localhost|127(?:\.[0-9]{1,3}){3}|\[::1\]):[1-9][0-9]{0,4}/?', value)
+            or not endpoint(value)):
+        fail('Expected an HTTP proxy on loopback with an explicit port')
+    proxy = urlsplit(value)
+    return proxy.hostname, proxy.port
+
+
+def adapter_options(profile, local):
+    options = profile.get('adapter_options', {})
+    if type(options) is not dict or options.keys() - {'http_proxy', 'omit_n'}:
+        fail('Unknown adapter options')
+    if 'omit_n' in options and (profile.get('adapter') != 'openai_chat' or options['omit_n'] is not True):
+        fail('Only Chat can omit the single-choice parameter')
+    if 'http_proxy' in options:
+        target = urlsplit(profile['base_url'])
+        if local or target.scheme != 'https' or ':' in target.hostname:
+            fail('CONNECT requires a remote HTTPS DNS name or IPv4 address')
+        proxy_address(options['http_proxy'])
+    return options
+
+
 def credential(value):
     if value is None:
         return
@@ -139,7 +163,7 @@ def parse(raw):
         integer(profile['max_output_tokens'], 1, 2**31-1, 'Output allowance')
         integer(profile['timeout_seconds'], 1,
                 MAX_LOOPBACK_TIMEOUT_SECONDS if local else MAX_TIMEOUT_SECONDS, 'Timeout')
-        shape(profile['adapter_options'], '')
+        adapter_options(profile, local)
     if name(cfg['active_profile']) not in profiles:
         fail()
     policy = cfg['policy']

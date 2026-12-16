@@ -244,7 +244,13 @@ def _child():
         if remaining <= 0:
             raise TimeoutError()
         factory = http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection
-        connection = factory(uri.hostname, uri.port, timeout=remaining)
+        proxy = request.get('http_proxy')
+        address = config.proxy_address(proxy) if proxy is not None else (uri.hostname, uri.port)
+        connection = factory(*address, timeout=remaining)
+        if proxy is not None:
+            # HTTPSConnection negotiates TLS with the original origin after
+            # CONNECT. No request headers or body belong to the tunnel setup.
+            connection.set_tunnel(uri.hostname, uri.port or 443)
         connection.response_class = _Response
         # HTTPS setup can load trust roots before connect starts.
         remaining = deadline.remaining()
@@ -310,7 +316,8 @@ def _child():
 def invoke(profile, suffix, wire, secret):
     """Exactly one POST. No redirects, ambient proxy, automatic retry or fallback."""
     import base64
-    config.endpoint(profile['base_url'])
+    local = config.endpoint(profile['base_url'])
+    options = config.adapter_options(profile, local)
     deadline = profile.get('_deadline')
     if deadline is None:
         start_ns = time.monotonic_ns()
@@ -324,7 +331,8 @@ def invoke(profile, suffix, wire, secret):
     if not executable:
         return not_sent
     request = encoded(dict(url=profile['base_url'].rstrip('/')+suffix,
-                           wire=base64.b64encode(wire).decode(), secret=secret))
+                           wire=base64.b64encode(wire).decode(), secret=secret,
+                           http_proxy=options.get('http_proxy')))
     if deadline.remaining() <= 0:
         return not_sent
     # Bind the child to this exact package, including unpacked-wheel validation.

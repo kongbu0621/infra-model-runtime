@@ -106,8 +106,12 @@ def prepare(profile, text, output_tokens, contract):
         path = '/responses'
     elif profile['adapter'] == 'openai_chat':
         body = dict(model=profile['model'], messages=[{'role':'system','content':SYSTEM},
-                    {'role':'user','content':text}], stream=False, n=1,
+                    {'role':'user','content':text}], stream=False,
                     response_format={'type':'json_object'})
+        # Omission affects the frozen wire and both admission limits. The
+        # response contract still requires exactly one indexed choice.
+        if not profile.get('adapter_options', {}).get('omit_n'):
+            body['n'] = 1
         body[contract['chat_output_parameter']] = output_tokens
         path = '/chat/completions'
     else:
