@@ -124,12 +124,12 @@ class HostedTests(unittest.TestCase):
         def slow_copy(key, raw):
             put(key, raw)
             if key.role == 'wire':
-                clock.monotonic.return_value += 2
+                clock.monotonic_ns.return_value += 2_000_000_000
 
         with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
              patch.object(self.content, 'put_if_absent', side_effect=slow_copy):
             clock.time_ns.return_value = start*1_000_000
-            clock.monotonic.return_value = 10
+            clock.monotonic_ns.return_value = 10_000_000_000
             self.error('EXPIRED', lambda: self.r.run('example', 'job'))
         self.assertFalse(self.sends)
         self.assertEqual(self.reopen().budget().issued_calls, 0)
@@ -139,13 +139,13 @@ class HostedTests(unittest.TestCase):
         approval = self.r._approval
 
         def delayed(*args):
-            clock.monotonic.return_value += 3
+            clock.monotonic_ns.return_value += 3_000_000_000
             return approval(*args)
 
         with patch.object(self.app, 'issue', wraps=self.app.issue) as issue:
             with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
                  patch.object(self.r, '_approval', side_effect=delayed):
-                clock.monotonic.return_value = 10
+                clock.monotonic_ns.return_value = 10_000_000_000
                 clock.time_ns.return_value = time.time_ns()
                 self.error('EXPIRED', lambda: self.r.run('example', 'job'))
             issue.assert_not_called()
@@ -170,12 +170,12 @@ class HostedTests(unittest.TestCase):
 
         def audit(tx, calls):
             if any(state.issued for _, state in calls):
-                clock.monotonic.return_value += 3
+                clock.monotonic_ns.return_value += 3_000_000_000
 
         with patch.object(self.app, 'issue', side_effect=grant) as issue:
             with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
                  patch.object(self.app, 'audit', side_effect=audit):
-                clock.monotonic.return_value = 10
+                clock.monotonic_ns.return_value = 10_000_000_000
                 clock.time_ns.return_value = time.time_ns()
                 self.error('EXPIRED', lambda: self.r.run('example', 'job'))
             issue.assert_called_once()
@@ -199,7 +199,7 @@ class HostedTests(unittest.TestCase):
 
         def pause(stage):
             if stage == 'after_dispatch':
-                clock.monotonic.return_value += 2
+                clock.monotonic_ns.return_value += 2_000_000_000
 
         def lost_ack(key, raw):
             put(key, raw)
@@ -210,7 +210,7 @@ class HostedTests(unittest.TestCase):
              patch.object(self.r._store, '_checkpoint', side_effect=pause), \
              patch.object(self.content, 'put_if_absent', side_effect=lost_ack):
             clock.time_ns.return_value = start*1_000_000
-            clock.monotonic.return_value = 10
+            clock.monotonic_ns.return_value = 10_000_000_000
             with self.assertRaisesRegex(OSError, 'lost confirmation'):
                 self.r.run('example', 'job')
         self.assertFalse(self.sends)

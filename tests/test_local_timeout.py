@@ -90,7 +90,7 @@ class LocalTimeoutTests(unittest.TestCase):
             rt, start = self.pending(path)
             with patch.object(model, 'time') as clock, patch.object(transport, 'invoke') as send:
                 clock.time_ns.side_effect = [start*1_000_000, (start-200)*1_000_000, (start-200)*1_000_000]
-                clock.monotonic.return_value = 10
+                clock.monotonic_ns.return_value = 10_000_000_000
                 send.return_value = (dict(status=200, complete=True, sent='response_received'), response('openai_chat'))
                 with self.assertRaises(RuntimeFailure) as raised:
                     rt.run('trial', 'one')
@@ -109,18 +109,18 @@ class LocalTimeoutTests(unittest.TestCase):
 
                 def prepare_run(*args):
                     result = prepare(*args)
-                    clock.monotonic.return_value += preflight
+                    clock.monotonic_ns.return_value += preflight * 1_000_000_000
                     return result
 
                 def pause(stage):
                     if stage == 'after_dispatch':
-                        clock.monotonic.return_value = 10 + elapsed
+                        clock.monotonic_ns.return_value = int((10 + elapsed) * 1_000_000_000)
                         clock.time_ns.return_value = (start + 100)*1_000_000
 
                 with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
                      patch.object(rt, '_prepare_run', side_effect=prepare_run), \
                      patch.object(rt._store, '_checkpoint', side_effect=pause), patch.object(transport, 'invoke') as send:
-                    clock.monotonic.return_value = 10
+                    clock.monotonic_ns.return_value = 10_000_000_000
                     clock.time_ns.return_value = start*1_000_000
                     send.return_value = (dict(status=200, complete=True, sent='response_received'), response('openai_chat'))
                     status = rt.run('trial', 'one')
@@ -149,7 +149,7 @@ class LocalTimeoutTests(unittest.TestCase):
                     def delayed(*args):
                         # Time spent acquiring the transaction and validating
                         # its snapshot, before the one-shot issue decision.
-                        clock.monotonic.return_value += limit + offset
+                        clock.monotonic_ns.return_value += int((limit + offset) * 1_000_000_000)
                         return approval(*args)
 
                     reply = dict(status=200, complete=True, sent='response_received'), response('openai_chat')
@@ -157,7 +157,7 @@ class LocalTimeoutTests(unittest.TestCase):
                         with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
                              patch.object(rt, '_approval', side_effect=delayed):
                             clock.time_ns.return_value = start * 1_000_000
-                            clock.monotonic.return_value = 10
+                            clock.monotonic_ns.return_value = 10_000_000_000
                             if offset < 0:
                                 self.assertEqual(rt.run('trial', 'one').call.outcome, 'ok')
                                 self.assertEqual(send.call_args.args[0]['timeout_seconds'], -offset)
@@ -198,14 +198,14 @@ class LocalTimeoutTests(unittest.TestCase):
                         armed = True
                     if armed and site == stage:
                         armed = False
-                        clock.monotonic.return_value += elapsed
+                        clock.monotonic_ns.return_value += int(elapsed * 1_000_000_000)
                         clock.time_ns.return_value += wall_ms * 1_000_000
 
                 reply = dict(status=200, complete=True, sent='response_received'), response('openai_chat')
                 with patch.object(transport, 'invoke', return_value=reply) as send:
                     with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
                          patch.object(rt._store, '_checkpoint', side_effect=advance):
-                        clock.monotonic.return_value = 10
+                        clock.monotonic_ns.return_value = 10_000_000_000
                         clock.time_ns.return_value = start * 1_000_000
                         if error:
                             with self.assertRaises(RuntimeFailure) as caught:
@@ -235,6 +235,48 @@ class LocalTimeoutTests(unittest.TestCase):
                         self.assertEqual(reopened.run('trial', 'one').call.outcome, 'ok')
                         send.assert_called_once()
 
+    def test_exact_task_deadline_with_fractional_start_and_lagging_wall(self):
+        # Fractional starts can round up an end computed by adding float
+        # seconds. Even a tiny positive remainder would spend the only permit.
+        for start_ms, ttl in ((100_000_001, 100), (16_777_216_002, 899_999)):
+            for offset_ns in (-1, 0, 1):
+                with self.subTest(start=start_ms, ttl=ttl, offset=offset_ns), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'db'
+                    rt, start = self.pending(path, ttl=ttl)
+                    before = rt.budget()
+                    current = start_ms * 1_000_000
+                    wall = start
+                    clock = SimpleNamespace(monotonic_ns=lambda: current,
+                                            monotonic=lambda: current / 1_000_000_000,
+                                            time_ns=lambda: wall * 1_000_000)
+
+                    def advance(stage):
+                        nonlocal current, wall
+                        if stage == 'before_dispatch_commit':
+                            current += ttl * 1_000_000 + offset_ns
+                            wall += ttl - 1
+                        elif stage == 'after_dispatch':
+                            current += 1_000_000
+                            wall += 1
+
+                    with patch.object(model, 'time', clock), patch.object(transport, 'time', clock), \
+                         patch.object(rt._store, '_checkpoint', side_effect=advance), \
+                         patch.object(transport, 'invoke') as send:
+                        if offset_ns < 0:
+                            status = rt.run('trial', 'one')
+                        else:
+                            with self.assertRaises(RuntimeFailure) as error:
+                                rt.run('trial', 'one')
+                            self.assertEqual((error.exception.code, error.exception.commit_state),
+                                             ('EXPIRED', 'not_committed'))
+                        send.assert_not_called()
+                    if offset_ns < 0:
+                        self.check_not_sent(path, status)
+                    else:
+                        reopened = ModelRuntime(path)
+                        self.assertEqual(reopened.budget(), before)
+                        self.assertFalse(reopened.recover('trial', 'one').call.issued)
+
     def test_expired_worker_is_reaped_without_receiving_input(self):
         with tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
             path = Path(tmp) / 'db'
@@ -245,12 +287,12 @@ class LocalTimeoutTests(unittest.TestCase):
                 child = spawn(*args, **kwargs)
                 children.append(child)
                 # Advance only the parent clock, with the real worker alive.
-                clock.monotonic.return_value += 3
+                clock.monotonic_ns.return_value += 3_000_000_000
                 return child
 
             with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
                  patch.object(transport.subprocess, 'Popen', side_effect=delayed):
-                clock.monotonic.return_value = time.monotonic()
+                clock.monotonic_ns.return_value = time.monotonic_ns()
                 clock.time_ns.return_value = start*1_000_000
                 status = rt.run('trial', 'one')
             self.assertEqual(len(children), 1)
@@ -261,7 +303,7 @@ class LocalTimeoutTests(unittest.TestCase):
     def test_worker_rechecks_before_post_and_keeps_response_after_post(self):
         for event in ('expired', 'wall_expired', 'rollback', 'after_post'):
             with self.subTest(event=event), server() as (url, calls):
-                limits = encoded(dict(end=12.0, last_ms=1000, end_ms=3000))
+                limits = encoded(dict(end_ns=12_000_000_000, last_ms=1000, end_ms=3000))
                 request_data = encoded(dict(url=url+'/chat/completions', wire='e30=', secret=None))
                 payload = limits + b'\n' + request_data
                 connection = transport.http.client.HTTPConnection
@@ -270,7 +312,7 @@ class LocalTimeoutTests(unittest.TestCase):
                 def connected(conn):
                     connect(conn)
                     if event == 'expired':
-                        clock.monotonic.return_value = 12
+                        clock.monotonic_ns.return_value = 12_000_000_000
                     elif event == 'wall_expired':
                         clock.time_ns.return_value = 3_000_000_000
                     elif event == 'rollback':
@@ -283,7 +325,7 @@ class LocalTimeoutTests(unittest.TestCase):
 
                 with patch.object(transport, 'sys') as streams, patch.object(transport, 'time') as clock, \
                      patch.object(connection, 'connect', connected), patch.object(connection, 'request', post):
-                    clock.monotonic.return_value = 10
+                    clock.monotonic_ns.return_value = 10_000_000_000
                     clock.time_ns.return_value = 1_000_000_000
                     streams.stdin.buffer = BytesIO(payload)
                     streams.stdout.buffer = BytesIO()
@@ -365,7 +407,7 @@ class LocalTimeoutTests(unittest.TestCase):
 
                 with patch.object(transport, 'time') as clock, patch.object(transport, 'encoded', serialize):
                     clock.time_ns.return_value = stamp
-                    clock.monotonic.side_effect = time.monotonic
+                    clock.monotonic_ns.side_effect = time.monotonic_ns
                     meta, body = transport.invoke(dict(base_url=url, timeout_seconds=900), '/responses', b'{}', None)
                 if advance:
                     self.assertEqual(calls, [])

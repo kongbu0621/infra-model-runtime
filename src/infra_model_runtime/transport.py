@@ -175,9 +175,13 @@ def _echoes_secret(raw, secret):
 @dataclass
 class Deadline:
     """Ephemeral limits shared with the local worker, never persisted or sent over HTTP."""
-    end: float
+    end_ns: int
     last_ms: int
     end_ms: int
+
+    def monotonic_remaining(self):
+        # Subtract in integer nanoseconds before converting to I/O seconds.
+        return (self.end_ns - time.monotonic_ns()) / 1_000_000_000
 
     def remaining(self):
         left = self.sample()
@@ -187,13 +191,13 @@ class Deadline:
         """Return remaining seconds, or None if the wall clock regressed."""
         # Both processes use the same monotonic clock on Linux. A later wall
         # sample can shorten this window but can never grant more time.
-        sampled = time.monotonic()
+        sampled_ns = time.monotonic_ns()
         now = time.time_ns() // 1_000_000
         if now < self.last_ms:
             return None
         self.last_ms = now
-        self.end = min(self.end, sampled + (self.end_ms - now) / 1000)
-        return self.end - time.monotonic()
+        self.end_ns = min(self.end_ns, sampled_ns + (self.end_ms - now) * 1_000_000)
+        return self.monotonic_remaining()
 
 
 def _child():
@@ -241,7 +245,7 @@ def _child():
         while len(captured) <= MAX_RESPONSE:
             # Once sent, retain a real response within the monotonic window.
             # A wall-clock adjustment cannot retract the POST.
-            remaining = deadline.end - time.monotonic()
+            remaining = deadline.monotonic_remaining()
             if remaining <= 0:
                 raise TimeoutError()
             if connection.sock is not None:
@@ -268,10 +272,10 @@ def invoke(profile, suffix, wire, secret):
     config.endpoint(profile['base_url'])
     deadline = profile.get('_deadline')
     if deadline is None:
-        start = time.monotonic()
+        start_ns = time.monotonic_ns()
         now = time.time_ns() // 1_000_000
         timeout = profile['timeout_seconds']
-        deadline = Deadline(start + timeout, now, now + int(timeout * 1000))
+        deadline = Deadline(start_ns + int(timeout * 1_000_000_000), now, now + int(timeout * 1000))
     not_sent = dict(status=None, complete=False, sent='not_sent'), b''
     request = encoded(dict(url=profile['base_url'].rstrip('/')+suffix,
                            wire=base64.b64encode(wire).decode(), secret=secret))
@@ -300,7 +304,7 @@ def invoke(profile, suffix, wire, secret):
         # Frame the final wall sample separately from the pre-encoded request.
         # From here until handoff, only measure elapsed time on the shared clock.
         payload = encoded(vars(deadline)) + b'\n' + request
-        remaining = deadline.end - time.monotonic()
+        remaining = deadline.monotonic_remaining()
         if remaining <= 0:
             _stop(process)
             return not_sent

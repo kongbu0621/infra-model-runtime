@@ -500,7 +500,7 @@ class ModelRuntime:
         """Issue once after preflight. A restarted/repeated run only reconciles capture."""
         # Anchor the remaining task window before host preflight. The service
         # timeout still starts at the issue transaction, not at registration.
-        entered = time.monotonic()
+        entered_ns = time.monotonic_ns()
         entered_ms = time.time_ns() // 1_000_000
         call, job = self._prepare_run(namespace, request_id)
         if call['issued']:
@@ -519,7 +519,7 @@ class ModelRuntime:
                 require(left is not None, 'CLOCK_ERROR')
                 require(left > 0, 'EXPIRED')
 
-        start = time.monotonic()
+        start_ns = time.monotonic_ns()
         with s._transaction(('issue', namespace, request_id), validate_commit=validate_dispatch) as db:
             call = s._call(db, namespace, request_id);job = s._job(db, namespace, request_id)
             if not call['issued']:
@@ -528,7 +528,7 @@ class ModelRuntime:
                 key = s._data(db, 'rt_model_meta', 1)['key']
                 require(hmac.compare_digest(_tag(key, secret), approval['secret_tag']), 'CREDENTIAL_CHANGED')
                 # Reuse the one-shot grant and budget transaction, including app revalidation.
-                issue_time = time.monotonic()
+                issue_ns = time.monotonic_ns()
                 now = time.time_ns() // 1_000_000
                 require(now >= entered_ms, 'CLOCK_ERROR')
                 # Lock acquisition and snapshot checks consume the configured
@@ -536,10 +536,12 @@ class ModelRuntime:
                 task_ms = call['request']['deadline_ms']
                 timeout = job['profile']['timeout_seconds']
                 end_ms = min(task_ms, now + timeout * 1000)
-                end = min(entered + (task_ms - entered_ms) / 1000,
-                          start + timeout, issue_time + (end_ms - now) / 1000)
-                require(issue_time < end, 'EXPIRED')
-                deadline = transport.Deadline(end, now, end_ms)
+                # An exact deadline must never round up to a positive remainder.
+                end_ns = min(entered_ns + (task_ms - entered_ms) * 1_000_000,
+                             start_ns + timeout * 1_000_000_000,
+                             issue_ns + (end_ms - now) * 1_000_000)
+                require(issue_ns < end_ns, 'EXPIRED')
+                deadline = transport.Deadline(end_ns, now, end_ms)
                 s._issue(db, namespace, request_id, now)
                 job.update(dispatch_at_ms=now, dispatch_deadline_ms=end_ms)
                 s._save_job(db, namespace, request_id, job)
