@@ -9,7 +9,7 @@ __all__ = ["ApplicationPort", "Budget", "CallState", "Config", "IssuePermit",
            "Runtime", "RuntimeFailure"]
 
 from .model import Generation, ModelRuntime, ModelStatus
-__version__ = "0.1.0a2"
+__version__ = "0.1.0a3"
 __all__ += ["Generation", "ModelRuntime", "ModelStatus"]
 
 from .content import ContentKey, ContentPort
