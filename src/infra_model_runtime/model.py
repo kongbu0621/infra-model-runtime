@@ -498,13 +498,18 @@ class ModelRuntime:
 
     def run(self, namespace, request_id):
         """Issue once after preflight. A restarted/repeated run only reconciles capture."""
+        # Anchor the remaining task window before host preflight. The service
+        # timeout still starts at the issue transaction, not at registration.
+        entered = time.monotonic()
+        entered_ms = time.time_ns() // 1_000_000
         call, job = self._prepare_run(namespace, request_id)
         if call['issued']:
             return self.recover(namespace, request_id)
         if call['cancelled']:
             return self.status(namespace, request_id)
         secret = _resolve(job['profile']['credential_ref'])
-        s = self._store;start = time.monotonic();now = time.time_ns() // 1000000
+        s = self._store
+        start = time.monotonic()
         with s._transaction(('issue', namespace, request_id)) as db:
             call = s._call(db, namespace, request_id);job = s._job(db, namespace, request_id)
             if call['issued']:
@@ -515,7 +520,11 @@ class ModelRuntime:
                 key = s._data(db, 'rt_model_meta', 1)['key']
                 require(hmac.compare_digest(_tag(key, secret), approval['secret_tag']), 'CREDENTIAL_CHANGED')
                 # Reuse the one-shot grant and budget transaction, including app revalidation.
-                now = time.time_ns() // 1000000
+                issue_time = time.monotonic()
+                now = time.time_ns() // 1_000_000
+                require(now >= entered_ms, 'CLOCK_ERROR')
+                task_end = entered + (call['request']['deadline_ms'] - entered_ms) / 1000
+                require(issue_time < task_end, 'EXPIRED')
                 s._issue(db, namespace, request_id, now)
                 job.update(dispatch_at_ms=now, dispatch_deadline_ms=min(call['request']['deadline_ms'], now+job['profile']['timeout_seconds']*1000))
                 s._save_job(db, namespace, request_id, job)
@@ -525,12 +534,14 @@ class ModelRuntime:
         if not issued:
             return self.recover(namespace, request_id)
         s._checkpoint('after_dispatch')
-        current = time.time_ns() // 1000000
-        remaining = min((job['dispatch_deadline_ms']-current)/1000, job['profile']['timeout_seconds']-(time.monotonic()-start))
-        if current < now or remaining <= 0:
+        end_ms = job['dispatch_deadline_ms']
+        deadline = transport.Deadline(min(task_end, start + job['profile']['timeout_seconds'],
+                                          issue_time + (end_ms - now) / 1000), now, end_ms)
+        remaining = deadline.remaining()
+        if remaining <= 0:
             meta, raw = dict(status=None, complete=False, sent='not_sent'), b''
         else:
-            target = dict(job['profile'], timeout_seconds=remaining)
+            target = dict(job['profile'], timeout_seconds=remaining, _deadline=deadline)
             suffix = '/responses' if target['adapter'] == 'openai_responses' else '/chat/completions'
             try:
                 meta, raw = transport.invoke(target, suffix, wire, secret)

@@ -1,5 +1,7 @@
 """Opt-in loopback wait limits; no provider or real model."""
+from io import BytesIO
 import json
+import subprocess
 import tempfile
 import time
 import unittest
@@ -7,9 +9,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from infra_model_runtime import Generation, HostedModelRuntime, ModelRuntime, RuntimeFailure
-from infra_model_runtime import transport
+from infra_model_runtime import model, transport
 from infra_model_runtime._boundary import encoded
 from r2_fixtures import CONTRACT, configuration, response
+from test_r2_http import server
 
 
 class LocalTimeoutTests(unittest.TestCase):
@@ -61,3 +64,122 @@ class LocalTimeoutTests(unittest.TestCase):
                     self.assertEqual(resumed.budget().issued_calls, 1)
                     self.assertEqual(resumed.budget().output_reserved, 0 if known else 64)
                     sender.assert_called_once()
+
+    def pending(self, path, url='http://127.0.0.1:8080/v1', *, ttl=2000):
+        rt = ModelRuntime.create(path, self.config(url, 900))
+        rt.approve('ok', 'local', account='test', service_revision='1', capability_contract=CONTRACT)
+        start = time.time_ns() // 1_000_000
+        rt.submit(Generation('trial', 'one', 'answer', 'text', ('local',), 64, start + ttl))
+        return rt, start
+
+    def check_not_sent(self, path, status):
+        self.assertEqual(status.send_state, 'not_sent')
+        self.assertTrue(status.call.terminal)
+        reopened = ModelRuntime(path)
+        with patch.object(transport, 'invoke') as send:
+            self.assertEqual(reopened.run('trial', 'one'), status)
+            send.assert_not_called()
+        b = reopened.budget()
+        self.assertEqual((b.issued_calls, b.input_bytes, b.output_reserved,
+                          b.output_used, b.execution_occupied), (1, 0, 0, 0, 0))
+
+    def test_clock_regression_during_issue_never_grants_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'db'
+            rt, start = self.pending(path)
+            with patch.object(model, 'time') as clock, patch.object(transport, 'invoke') as send:
+                clock.time_ns.side_effect = [start*1_000_000, (start-200)*1_000_000, (start-200)*1_000_000]
+                clock.monotonic.return_value = 10
+                send.return_value = (dict(status=200, complete=True, sent='response_received'), response('openai_chat'))
+                with self.assertRaises(RuntimeFailure) as raised:
+                    rt.run('trial', 'one')
+                self.assertEqual(raised.exception.code, 'CLOCK_ERROR')
+                send.assert_not_called()
+            self.assertEqual(ModelRuntime(path).budget().issued_calls, 0)
+
+    def test_short_task_uses_elapsed_time_even_if_wall_clock_lags(self):
+        for elapsed in (1.25, 2, 3):
+            with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'db'
+                rt, start = self.pending(path)
+                # A pause during COMMIT consumes the short task's remaining
+                # window, even when only 100 ms have elapsed on the wall clock.
+                def pause(stage):
+                    if stage == 'after_dispatch':
+                        clock.monotonic.return_value = 10 + elapsed
+                        clock.time_ns.return_value = (start + 100)*1_000_000
+
+                with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                     patch.object(rt._store, '_checkpoint', side_effect=pause), patch.object(transport, 'invoke') as send:
+                    clock.monotonic.return_value = 10
+                    clock.time_ns.return_value = start*1_000_000
+                    send.return_value = (dict(status=200, complete=True, sent='response_received'), response('openai_chat'))
+                    status = rt.run('trial', 'one')
+                if elapsed < 2:
+                    send.assert_called_once()
+                    self.assertEqual(send.call_args.args[0]['timeout_seconds'], 2-elapsed)
+                else:
+                    send.assert_not_called()
+                    self.check_not_sent(path, status)
+
+    def test_expired_worker_is_reaped_without_receiving_input(self):
+        with tempfile.TemporaryDirectory() as tmp, server() as (url, calls):
+            path = Path(tmp) / 'db'
+            rt, start = self.pending(path, url)
+            spawn = subprocess.Popen
+            children = []
+            def delayed(*args, **kwargs):
+                child = spawn(*args, **kwargs)
+                children.append(child)
+                # Advance only the parent clock, with the real worker alive.
+                clock.monotonic.return_value += 3
+                return child
+
+            with patch.object(model, 'time') as clock, patch.object(transport, 'time', clock), \
+                 patch.object(transport.subprocess, 'Popen', side_effect=delayed):
+                clock.monotonic.return_value = time.monotonic()
+                clock.time_ns.return_value = start*1_000_000
+                status = rt.run('trial', 'one')
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll())
+            self.assertEqual(calls, [])
+            self.check_not_sent(path, status)
+
+    def test_worker_rechecks_before_post_and_keeps_response_after_post(self):
+        for event in ('expired', 'wall_expired', 'rollback', 'after_post'):
+            with self.subTest(event=event), server() as (url, calls):
+                payload = encoded(dict(url=url+'/chat/completions', wire='e30=', secret=None,
+                                       timeout=900, deadline=dict(end=12.0, last_ms=1000, end_ms=3000)))
+                connection = transport.http.client.HTTPConnection
+                connect, request = connection.connect, connection.request
+
+                def connected(conn):
+                    connect(conn)
+                    if event == 'expired':
+                        clock.monotonic.return_value = 12
+                    elif event == 'wall_expired':
+                        clock.time_ns.return_value = 3_000_000_000
+                    elif event == 'rollback':
+                        clock.time_ns.return_value = 999_000_000
+
+                def post(conn, *args, **kwargs):
+                    request(conn, *args, **kwargs)
+                    if event == 'after_post':
+                        clock.time_ns.return_value = 999_000_000
+
+                with patch.object(transport, 'sys') as streams, patch.object(transport, 'time') as clock, \
+                     patch.object(connection, 'connect', connected), patch.object(connection, 'request', post):
+                    clock.monotonic.return_value = 10
+                    clock.time_ns.return_value = 1_000_000_000
+                    streams.stdin.buffer = BytesIO(payload)
+                    streams.stdout.buffer = BytesIO()
+                    transport._child()
+                    header, body = streams.stdout.buffer.getvalue().split(b'\n', 1)
+                if event == 'after_post':
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(json.loads(header), dict(sent='response_received', complete=True, status=200))
+                    self.assertEqual(body, response('openai_chat'))
+                else:
+                    self.assertEqual(calls, [])
+                    self.assertEqual(json.loads(header), dict(sent='not_sent', complete=False, status=None))
+                    self.assertEqual(body, b'')

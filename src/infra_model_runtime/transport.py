@@ -1,4 +1,5 @@
 """Bounded subprocess HTTP transport: deadline also covers DNS and slow peers."""
+from dataclasses import dataclass
 import http.client
 import json
 import re
@@ -171,22 +172,48 @@ def _echoes_secret(raw, secret):
     return False
 
 
+@dataclass
+class Deadline:
+    """Ephemeral limits shared with the local worker, never persisted or sent over HTTP."""
+    end: float
+    last_ms: int
+    end_ms: int
+
+    def remaining(self):
+        # Both processes use the same monotonic clock on Linux. A later wall
+        # sample can shorten this window but can never grant more time.
+        sampled = time.monotonic()
+        now = time.time_ns() // 1_000_000
+        if now < self.last_ms:
+            return 0.0
+        self.last_ms = now
+        self.end = min(self.end, sampled + (self.end_ms - now) / 1000)
+        return self.end - time.monotonic()
+
+
 def _child():
     import base64
     request = json.loads(sys.stdin.buffer.read(131073))
     raw = base64.b64decode(request['wire'], validate=True)
     uri = urlsplit(request['url'])
-    deadline = time.monotonic()+request['timeout']
+    deadline = Deadline(**request['deadline'])
+    remaining = deadline.remaining()
     connection = (http.client.HTTPSConnection if uri.scheme == 'https' else http.client.HTTPConnection)(
-        uri.hostname, uri.port, timeout=request['timeout'])
+        uri.hostname, uri.port, timeout=remaining)
     connection.response_class=_Response
     captured = b''
     status, complete, sent = None, False, 'not_sent'
     try:
+        if remaining <= 0:
+            raise TimeoutError()
         connection.connect()  # Parent deadline also covers blocking DNS.
         headers = {'Content-Type':'application/json','Accept':'application/json','Accept-Encoding':'identity','Connection':'close'}
         if request['secret'] is not None:
             headers['Authorization'] = 'Bearer '+request['secret']
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError()
+        connection.sock.settimeout(remaining)
         sent = 'maybe_sent'
         connection.request('POST', uri.path or '/', body=raw, headers=headers)
         response = connection.getresponse()
@@ -206,7 +233,9 @@ def _child():
         body=_ChunkedBody(response.fp) if transfer else response
         # Read one byte beyond the limit to distinguish exact EOF from truncation.
         while len(captured) <= MAX_RESPONSE:
-            remaining = deadline-time.monotonic()
+            # Once sent, retain a real response within the monotonic window.
+            # A wall-clock adjustment cannot retract the POST.
+            remaining = deadline.end - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError()
             if connection.sock is not None:
@@ -231,8 +260,17 @@ def invoke(profile, suffix, wire, secret):
     """Exactly one POST. No redirects, ambient proxy, automatic retry or fallback."""
     import base64
     config.endpoint(profile['base_url'])
-    payload = encoded(dict(url=profile['base_url'].rstrip('/')+suffix, wire=base64.b64encode(wire).decode(),
-                           secret=secret, timeout=profile['timeout_seconds']))
+    deadline = profile.get('_deadline')
+    if deadline is None:
+        start = time.monotonic()
+        now = time.time_ns() // 1_000_000
+        timeout = profile['timeout_seconds']
+        deadline = Deadline(start + timeout, now, now + int(timeout * 1000))
+    not_sent = dict(status=None, complete=False, sent='not_sent'), b''
+    if deadline.remaining() <= 0:
+        return not_sent
+    request = dict(url=profile['base_url'].rstrip('/')+suffix, wire=base64.b64encode(wire).decode(),
+                   secret=secret)
     # Bind the child to this exact package, including unpacked-wheel validation.
     from pathlib import Path
     package = str(Path(__file__).resolve().parents[1])
@@ -240,13 +278,21 @@ def invoke(profile, suffix, wire, secret):
     # explicitly load the parent's package; credentials still travel only on stdin.
     bootstrap = ('import sys; sys.path.insert(0, sys.argv[1]); '
                  'from infra_model_runtime.transport import _child; _child()')
-    deadline = time.monotonic()+profile['timeout_seconds']
     process = subprocess.Popen([sys.executable,'-I','-B','-c',bootstrap,package], stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True)
     output = b''
     try:
-        # communicate enforces an absolute wall deadline, including sending input to the child.
-        output, _ = process.communicate(payload, timeout=max(0.001, deadline-time.monotonic()))
+        # Until the first communicate the worker has no request. Do not grant
+        # a minimum grace period after expiry, even for an already running child.
+        if deadline.remaining() <= 0:
+            _stop(process)
+            return not_sent
+        payload = encoded(dict(request, deadline=vars(deadline)))
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            _stop(process)
+            return not_sent
+        output, _ = process.communicate(payload, timeout=remaining)
     except subprocess.TimeoutExpired:
         _stop(process)
         return dict(status=None, complete=False, sent='maybe_sent'), b''
