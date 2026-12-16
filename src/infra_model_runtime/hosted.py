@@ -289,6 +289,11 @@ class HostedModelRuntime(ModelRuntime):
         with s._transaction(('content-intent', namespace, request_id, role), readonly=not confirm) as db:
             if not self._content_needed(db, namespace, request_id, operation):
                 return None
+            if operation == 'prepare':
+                # Check the frozen route after the application's read decision,
+                # before recording a copy intent. Historical reads and settlement
+                # do not grant a new dispatch and must remain available.
+                configuration.check_proxy_target(s._job(db, namespace, request_id)['profile'])
             if role == 'response':
                 require(s._job(db, namespace, request_id)['capture'] is not None, 'UNAVAILABLE')
             raw = s._payload(db, namespace, request_id, role)
