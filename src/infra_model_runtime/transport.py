@@ -172,32 +172,34 @@ def _echoes_secret(raw, secret):
     return False
 
 
-def _clock_pair(clock, last_ms=None):
-    """Pair the wall reading with a nearby monotonic tick, before preflight or I/O."""
+def _clock_pair(clock, last_ms=None, *, limits=None):
+    """Bound the wall-to-monotonic conversion without charging a pause twice."""
     tick = clock.monotonic_ns()
-    wall = clock.time_ns() // 1_000_000
-    if last_ms is not None and wall < last_ms:
-        return tick, None
-    # A slow wall read may already include the entire scheduling pause.
-    # Its closing tick bounds the implied deadline. Keep the earliest
-    # bound across pauses, expressed relative to the latest wall value.
     offset = None
-    for _ in range(3):
+    while True:
+        wall = clock.time_ns() // 1_000_000
+        if last_ms is not None and wall < last_ms:
+            return tick, None
         after = clock.monotonic_ns()
+        wall_ns = wall * 1_000_000
         if after - tick < 1_000_000:
-            break
-        refreshed = clock.time_ns() // 1_000_000
-        if refreshed < wall:
-            return after, None
-        # The refresh also covers a pause *after* a stale wall reading.
-        # Always end with a wall check, even when no close pair was found.
-        bound = after - wall * 1_000_000
-        offset = bound if offset is None else min(offset, bound)
-        tick, wall = after, refreshed
-    if offset is not None:
-        tick = min(tick, offset + wall * 1_000_000)
-    return tick, wall
+            return (tick if offset is None else min(tick, offset + wall_ns)), wall
 
+        # A slow read may already include the entire scheduling pause. Its
+        # closing tick bounds the deadline. Never discard an earlier bound.
+        bound = after - wall_ns
+        if limits is None and offset is not None:
+            # Before preflight we have no task yet. This provisional upper
+            # bound grants nothing. Issue must sample with both limits.
+            return min(offset, bound) + wall_ns, wall
+        offset = bound if offset is None else min(offset, bound)
+        if limits is not None:
+            end_ns, end_ms = limits
+            # Each additional observation costs at least 1 ms of the
+            # original window. Stop even if every wall read is delayed.
+            if after >= min(end_ns, offset + end_ms * 1_000_000):
+                return offset + wall_ns, wall
+        tick, last_ms = after, wall
 
 
 @dataclass
@@ -219,7 +221,7 @@ class Deadline:
         """Return remaining seconds, or None if the wall clock regressed."""
         # Both processes use the same monotonic clock on Linux. A later wall
         # sample can shorten this window but can never grant more time.
-        sampled_ns, now = _clock_pair(time, self.last_ms)
+        sampled_ns, now = _clock_pair(time, self.last_ms, limits=(self.end_ns, self.end_ms))
         if now is None:
             return None
         self.last_ms = now

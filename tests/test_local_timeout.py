@@ -133,7 +133,7 @@ class LocalTimeoutTests(unittest.TestCase):
 
     def test_pause_between_clock_reads_counts_elapsed_time_once(self):
         for site in ('entry', 'approved', 'before_dispatch_commit', 'after_dispatch'):
-            for pauses in ((1250,), (750, 750), (500, 500, 500), (499, 500, 1000)):
+            for pauses in ((1250,), (750, 750), (500, 500, 500), (499, 500, 1000), (400,) * 4, (125,) * 15):
                 with self.subTest(site=site, pauses=pauses), tempfile.TemporaryDirectory() as tmp:
                     self._check_sampling_pauses(Path(tmp) / 'db', site, pauses)
 
@@ -205,12 +205,32 @@ class LocalTimeoutTests(unittest.TestCase):
             with self.subTest(walls=walls), patch.object(transport, 'time') as clock:
                 deadline = transport.Deadline(12_000_000_000, 1000, 3000)
                 clock.time_ns.side_effect = [wall * 1_000_000 for wall in (*walls, walls[-1])]
-                clock.monotonic_ns.side_effect = [ms * 1_000_000 for ms in (10000, 10500, 11000, 11500, 11500)]
+                clock.monotonic_ns.side_effect = [ms * 1_000_000 for ms in (10000, 10500, 11000, 11500, 11500, 11500)]
                 self.assertEqual(deadline.sample(), expected)
                 self.assertLessEqual(deadline.end_ns, 12_000_000_000)
-                self.assertEqual(clock.time_ns.call_count, 3 if expected is None else 4)
+                self.assertEqual(clock.time_ns.call_count, 3 if expected is None or expected <= 0 else 4)
                 if expected is not None:
                     self.assertEqual(deadline.last_ms, walls[-1])
+
+    def test_continuous_stalls_stop_at_the_original_limit(self):
+        # Even if the wall clock freezes, a delayed read uses at least
+        # one millisecond. A forward step can end the wait sooner.
+        for advance, limit, reads in ((0, 2000, 5), (0, 1200, 3), (600, 2000, 4)):
+            with self.subTest(advance=advance, limit=limit):
+                elapsed = 0
+
+                def wall():
+                    nonlocal elapsed
+                    elapsed += 400
+                    self.assertLessEqual(elapsed, reads * 400)
+                    return (1000 + (elapsed + advance if advance else 0)) * 1_000_000
+
+                clock = SimpleNamespace(time_ns=wall, monotonic_ns=lambda: (10000 + elapsed) * 1_000_000)
+                deadline = transport.Deadline((10000 + limit) * 1_000_000, 1000, 3000)
+                with patch.object(transport, 'time', clock):
+                    self.assertLessEqual(deadline.sample(), 0)
+                self.assertEqual(elapsed, reads * 400)
+                self.assertLessEqual(deadline.end_ns, (10000 + limit) * 1_000_000)
 
     def test_wall_jump_and_pauses_on_either_side_of_the_read(self):
         # After a forward jump, pausing after each read leaves every wall

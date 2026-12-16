@@ -527,18 +527,18 @@ class ModelRuntime:
                 key = s._data(db, 'rt_model_meta', 1)['key']
                 require(hmac.compare_digest(_tag(key, secret), approval['secret_tag']), 'CREDENTIAL_CHANGED')
                 # Reuse the one-shot grant and budget transaction, including app revalidation.
-                issue_ns, now = transport._clock_pair(time, entered_ms)
-                require(entered_ms is not None and now is not None, 'CLOCK_ERROR')
-                # Lock acquisition and snapshot checks consume the configured
-                # wait. Use the same deadline for admission and handoff.
+                # Charge preflight to the task and lock acquisition to the
+                # configured wait. Sampling cannot restart either window.
+                require(entered_ms is not None, 'CLOCK_ERROR')
                 task_ms = call['request']['deadline_ms']
                 timeout = job['profile']['timeout_seconds']
+                cap_ns = min(entered_ns + (task_ms - entered_ms) * 1_000_000,
+                             start_ns + timeout * 1_000_000_000)
+                issue_ns, now = transport._clock_pair(time, entered_ms, limits=(cap_ns, task_ms))
+                require(now is not None, 'CLOCK_ERROR')
                 end_ms = min(task_ms, now + timeout * 1000)
-                # An exact deadline must never round up to a positive remainder.
-                end_ns = min(entered_ns + (task_ms - entered_ms) * 1_000_000,
-                             start_ns + timeout * 1_000_000_000,
-                             issue_ns + (end_ms - now) * 1_000_000)
-                require(issue_ns < end_ns, 'EXPIRED')
+                end_ns = min(cap_ns, issue_ns + (end_ms - now) * 1_000_000)
+                require(time.monotonic_ns() < end_ns, 'EXPIRED')
                 deadline = transport.Deadline(end_ns, now, end_ms)
                 s._issue(db, namespace, request_id, now, validate_issue=validate_dispatch)
                 job.update(dispatch_at_ms=now, dispatch_deadline_ms=end_ms)
