@@ -24,7 +24,7 @@
 
 本知识库由 **7 个 Public 组件仓库 + 2 个 Private 应用／内容仓库**协作。下图与职责表列出这 9 个仓库；私有仓库链接需要相应访问权限，公共组件可由其他宿主独立复用。
 
-实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署；两个新组件仍待实现。
+实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署。图中阶段保留制图时点，Wiki 和语义组件的[源码候选及适用范围](docs/ARCHITECTURE_MAPS.md)见正文。
 
 [![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](docs/diagrams/knowledge-repositories.svg)](https://github.com/kongbu0621/infra-model-runtime/raw/5e9a05d62b1a11f276df93ac182231a439b26557/docs/diagrams/knowledge-repositories.png)
 
@@ -38,8 +38,8 @@
 | --- | --- | --- |
 | Private | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench) | 业务宿主：材料、阅读、搜索、编辑、权限、任务策略、质量验收、采用与发布；提供模型、内容、语义查询及存储适配 |
 | Private | [engineering-experience](https://github.com/kongbu0621/engineering-experience) | 保存经验正文、成功与失败案例、适用条件、证据和 Git 修订；经验收录不自动完成 K 准入 |
-| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 待实现：组织获准证据、生成草稿候选、组装与检查引用、提出绑定基础修订的更新提案；候选由宿主保存和采用 |
-| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 待实现：定义版本、概念关系、证据关联、血缘及影响查询；具体含义与采用规则由业务层定义 |
+| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 候选版组装带引用的片段，支持绑定基础版本和重放。宿主保存与采用，语义充分性另核 |
+| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 候选版提供版本化定义、证据核对和给定关系集内的影响查询。具体含义与采用由业务层决定 |
 | Public | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 正式运行知识的审查、生效、采用、反馈、修订与退役；按需接入，不是普通阅读的前置 |
 | Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
 | Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
@@ -232,7 +232,7 @@ flowchart TB
 
 ## 与其他组件的关系
 
-以下区分已有公共机制和未来组合方向。R2/R3 的实现与验证以本仓合同和记录为准；两个新组件仍处于初始化阶段，尚未接入。独立使用不要求同时部署表中的其他组件。
+以下区分已有公共机制和未来组合方向。R2/R3 的实现与验证以本仓合同和记录为准。Wiki 与语义接口由宿主按需组合。独立使用不要求同时部署表中的其他组件。
 
 | 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
 | --- | --- | --- |
@@ -247,7 +247,9 @@ flowchart TB
 
 组件通过公共接口组合，各自保存其负责的状态和事实。Runtime 的调用完成、Ledger 的材料保存以及应用的业务验收，是需要分别核对的结果。
 
-新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
+Wiki 核心直接使用语义组件的轻量接口。这项依赖只发生在这两个包之间，本仓与它们的具体组合需要单独验收。应用负责材料权限、内容修订、术语含义和采用规则。组件分仓无需独立服务、重复数据库或共享可变业务状态。
+
+**调用记录与证据判断分开。** 例如配置切换后查旧结果，按原调用身份核对当时的请求、响应和用量。结果未知就保留未知，不能用新路线的再次生成补作首答。逐条判断依据是否充分由调用方组织，仅打开已保存的引用无需发起模型调用。
 
 ## 首版建设与验收
 
