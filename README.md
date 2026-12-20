@@ -251,12 +251,20 @@ flowchart TB
 
 ### 切换模型后如何核对首答
 
-在原库用原 `namespace` 和 `request_id` 查 [`status`](docs/R2_CONTRACT.md)。核对登记时的配置修订、发放、响应捕获、终结和用量。返回的 `provider_model` 来自原任务冻结的配置。要查服务自报的模型名，需另看原响应中的 `model` 字段。查旧结果不要调用 `run`，未发放的任务仍可能首次发送。
+在原库用原 `namespace` 和 `request_id` 查 [`status`](docs/R2_CONTRACT.md)。`provider_model` 来自登记时冻结的配置。服务自报的模型名需另查原响应的 `model` 字段。以下查询以具备相应读权为前提。只查旧记录时不要调用 `run`，它可能首次发送排队任务。
 
-- **请求和回包。** 有历史读权时，用 `read_payload` 分别核对输入、协议请求体和已捕获的响应。请求体在发送前就能保存。响应可能为空、截断或包含错误，不能直接当作助手首答。
-- **结果。** 用 `read_result(..., history=True)` 核对获准读取的历史输出。即便 Runtime 能返回原文，工作台也会拒绝把含有无效引用的回复作为研究稿读回。已发放但结果未知时沿原身份核查，[接续原捕获](docs/R3_HOSTED_CONTRACT.md#正常链及失败接续)不重发，后续生成不能补作首答。
-- **用量。** `usage_status` 描述回包中的用量字段。另查 `call.terminal` 和 `call.usage_final` 判断调用是否终结、用量是否定案。输出合格时用量仍可能缺失，[预留归零时调用也可能未决](docs/DATABASE_MAP.md#d1)。
-- **引用和采用。** 调用方按当时的材料版本逐条判断证据是否支持结论。仅查阅已保存的引用无需模型调用，仍须核对读权。历史结果可读不授予当前采用资格。
+| 原调用的状态 | 如何核对 |
+| --- | --- |
+| `call.issued` 为假 | 尚未发放。R2 登记后即可按读权核对输入和请求体。R3 在相应副本确认前读取会得到 `CONTENT_PENDING` |
+| 已发放，`response_captured` 为假 | 没有持久捕获，读取响应会得到 `UNAVAILABLE`。不能推断请求没发出去，保留原占用 |
+| 已捕获，`call.observation_revision` 为 0 | 尚未提交本地结算。即使 `code` 为 `OK`，也可能[仍在等待内容确认](docs/DATABASE_MAP.md#d2) |
+| 已捕获，`call.observation_revision` 大于 0 | 已记录本次观察。再查 `call.terminal` 和 `call.usage_final`，分别判断调用是否终结、用量是否定案 |
+
+- **请求和回包。** 用 `read_payload` 核对 `input`、`wire`、`response`。空字节可能来自明确未发送（`not_sent`）、发送情况未明（`maybe_sent`）或已收到响应（`response_received`）。用 `send_state` 判断发送进度，用 `capture_complete` 判断捕获是否完整。不能把空字节当作首答或零消耗的依据。
+- **结果和用量。** 用 `read_result(..., history=True)` 核对获准读取的历史输出。`usage_status` 描述回包中的用量字段。输出合格时用量仍可能缺失，[预留归零时调用也可能未决](docs/DATABASE_MAP.md#d1)。
+- **恢复。** 用 `recover` 接续原捕获。它可写入确认和结算记录，不重发请求。没有捕获时无法补回首答。若恢复后返回 `DENIED`，须考虑[结算已提交、状态读取被拒](docs/R3_HOSTED_CONTRACT.md#正常链及失败接续)的情况。
+- **当前资格。** 仅切换默认路线时，R3 仍按原目标和原批准核对当前结果。原目标配置改变、批准撤销或换批后，当前读取可能返回 `STALE`。重新批准相同目标也不会把新批准追溯给旧请求。
+- **引用和采用。** 即便 Runtime 能返回原文，工作台也会拒绝把引用编号无效的回复作为研究稿读回。查阅已保存的引用无需调用模型，仍须核对读权。调用方按原材料版本逐条判断证据是否支持结论，历史可读不授予当前采用资格。
 
 ## 首版建设与验收
 
