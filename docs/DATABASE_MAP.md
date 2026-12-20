@@ -27,6 +27,11 @@
 
 工作台与 Runtime 在现有合同下协作；新增语义记录计划复用宿主存储适配。Wiki 返回的候选关联也由宿主保存。共享数据库保留各组件的记录所有权和接口边界。
 
+**调用列表只有一条，预算为什么计了三次？** 例如，R3 通过 [`ClosedHistory`](R3_CLOSED_HISTORY.md) 接续两次已发放、已结清的旧调用，随后在同一库中登记并发放一次新调用。`budget().issued_calls` 为 3，Runtime 的 `list_calls` 只列出新调用。Runtime 接收封存来源摘要、累计用量和容量占用，宿主保留逐笔旧记录。工作台可按读权合并展示新旧记录。
+
+- **查列表。** [`list_calls(namespace, after=None, limit=32)`](../src/infra_model_runtime/model.py) 按单个命名空间内的 `request_id` 升序分页，预算覆盖全库。将本页最后一个编号作为 `after`，下一页只取比它大的编号。翻页期间若有新请求排在游标之前，后续页会漏掉它。页内任一条被拒读时，整次查询失败，不能按空页处理。
+- **查首答。** 列表中的每一项都是 `CallState`。已发放的请求在捕获响应前和捕获后尚未结算时，列表记录可能完全相同。用原 `namespace` 和 `request_id` 查 [`status`](../README.md#切换模型后如何核对首答) 的 `response_captured`。对于封存旧调用，Runtime 可能报 `NOT_FOUND`，仍须到宿主的历史入口核对。
+
 **怎样核对本地结算后的用量？** 先确认 `call.observation_revision` 大于 0。下面假设一次 Chat 调用预留 32 个输出 token，已完整捕获 HTTP 200，除列出的变化外，响应和输出均合格。
 
 - **缺少用量。** `usage_status` 为 `missing`，`call.output_units` 为空。调用已终结并释放执行名额，可按读权交付原文。用量尚未定案，`call.output_reserved` 仍为 32。
