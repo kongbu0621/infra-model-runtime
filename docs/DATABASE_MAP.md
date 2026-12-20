@@ -35,7 +35,7 @@
 
 | 相关仓库（类型） | 与这组存储的关系 | 管理、保存或使用什么 | 访问方式与边界 |
 | --- | --- | --- | --- |
-| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **管理：业务、任务、修订与采用** | 管理材料登记、稿件修订、权限、任务、策略、审阅发布及采用记录；通过内容版本引用关联 D2。 | 宿主提供协调库路径和锁。应用通过受限事务端口操作声明范围内的业务记录，不直接改写 Runtime 表。 |
+| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **管理：业务、任务、修订与采用** | 管理材料登记、草稿与提案正文、修订、权限、任务、策略、审阅发布及采用记录。来源引用关联 D2 的材料版本。 | 宿主提供协调库路径和锁。应用通过受限事务端口操作声明范围内的业务记录，不直接改写 Runtime 表。 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **管理：调用身份、状态、预算与恢复** | 管理原调用身份、状态、用量、预算占用/结算和恢复记录。 | R3 在 D1 暂存输入、协议请求体和捕获响应。D2 副本的写入与读回在事务外进行，D1 记录确认状态。 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **计划管理：定义、关系、血缘记录** | 计划管理版本化定义、概念关系、证据关联与血缘记录，引用 D2 的准确材料。 | 关系持久化仍待实现。通过明确存储接口落到宿主库，首次写入同时交付格式、迁移和恢复合同。 |
 | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **交回候选与引用映射** | Wiki 可返回绑定基础修订的候选，宿主记录任务、生成依据和修订关联。 | 不直接写 D1，也不拥有另一套稿件状态。需要上下文时经宿主获取获准输入。 |
@@ -45,6 +45,8 @@
 ### D2：Ledger 内容 SQLite
 
 Ledger 管理稳定内容身份、不可变版本、来源引用和操作回执。其他组件使用 Ledger 接口、宿主内容端口或准确版本引用。图中一个 D2 不表示所有应用和机器都访问同一个数据库文件。
+
+**保存草稿与发布文档分两步核对。** 工作台保存研究草稿、人工修订和更新提案时，把正文与对应回执写入 D1。D2 中的原始模型回复可能包含这些文字，但不能据此认定已保存草稿。以 Ledger 为发布目标时，工作台在 D1 登记发布计划，执行发布时才把指定修订及审阅记录组成的文档写入 D2。图中工作台与 D2 相连的“稿件”指这类发布内容。
 
 **回执丢失后，先核对 D1 是否已确认响应副本。** 假设 D2 已写入完整响应，用 `status` 查到 `code` 为 `OK`、`call.observation_revision` 为 0。若 D1 的 `content-confirm` 事务报 `commit_state=unknown`，提交和回滚都有可能。具备读权时，用原调用身份查 R3 的 `read_payload(..., "response")`。
 
@@ -62,9 +64,9 @@ Ledger 管理稳定内容身份、不可变版本、来源引用和操作回执�
 | 相关仓库（类型） | 与这组存储的关系 | 管理、保存或使用什么 | 访问方式与边界 |
 | --- | --- | --- | --- |
 | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **管理：内容身份、版本、字节与回执** | 在内容库保存元数据、准确字节、来源引用与读写回执，提供 create/append/read 等内容操作。 | 当前公共 SQLite 实现用 payloads BLOB 保存内容。保存成功确认内容事实，不决定稿件发布或知识生效。 |
-| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **接口读写：材料、模型内容与稿件** | 按准确版本保存或读回原材料、模型调用内容和稿件正文，D1 记录关联。 | 已有固定回复下的隔离集成。正文变化创建新版本，保留历史版本。 |
+| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **接口读写：材料、模型内容与稿件** | 按准确版本保存或读回原材料、模型调用内容及发布到 Ledger 的文档。 | 工作台在 D1 记录发布进度，单独保存草稿不会在 D2 创建发布版本。 |
 | [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **端口读写：准确请求与返回内容** | R3 发放前经宿主端口确认输入和协议请求体，捕获后另行确认响应。 | 请求体存在不能证明已发送，响应存在不能证明已收全或已结算。沿[原调用](R3_HOSTED_CONTRACT.md#正常链及失败接续)核对 D1。 |
-| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **交回带引用的候选** | 宿主按需保存候选正文。分层摘要等检索流程仍须另验。 | 没有独立正文库，不直接连 D2；候选的保存、采用和发布由宿主分别处理。 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **交回带引用的候选** | 工作台按需把候选保存为 D1 中的草稿或提案。图中经宿主把摘要等内容交给 D2 的计划仍须另验。 | 没有独立正文库，不直接连 D2；候选的保存、采用和发布由宿主分别处理。 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **核对证据与来源版本** | 宿主按权限独立读回原件，交给语义组件核对版本、全文摘要和摘录字节。 | 关系及血缘持久化计划由宿主适配 D1。引用 D2 不授予写库权限。 |
 | [domain-operational-knowledge-core](https://github.com/kongbu0621/domain-operational-knowledge-core)<br/>Public | **接口读写：知识材料与准确版本** | 保存或读回正式知识所引用的材料和内容，K 的审查、有效性及采用记录引用准确版本。 | 使用 K 配置绑定的 Ledger 实例；生命周期状态属于 D4，不由 Ledger 判定。 |
 | [control-production-plane](https://github.com/kongbu0621/control-production-plane)<br/>Public | **接口读写：成果归档与版本读回** | 通过已有适配归档成果，并按指定版本读回；生产运行与验收记录引用这些内容。 | 使用 P 配置绑定的 Ledger；验收事实属于 D5，归档成功不等于成果验收通过。 |
@@ -146,8 +148,9 @@ D7 是检索结构的逻辑角色，不代表必须新增一台数据库服务�
 | --- | --- | --- |
 | 经验正文产生新修订 | 经验库维护 D3 Git/文件 | 固定 Git 提交、文件路径和摘要 |
 | 工作台导入获准版本 | 经 Ledger 保存 D2；工作台在 D1 登记材料 | D1 材料记录引用 D2 的准确内容版本及 D3 来源 |
-| 整理并保存候选 | Runtime 在 D1 记录调用和预算，宿主经 D2 核对调用内容并另存候选正文 | 原任务、原调用身份、材料版本、定义版本和生成依据 |
-| 保存并采用稿件修订 | 工作台管理 D1 修订及业务状态，正文保存在 D2 | 稿件修订引用准确正文；生成、保存、采用、审阅、发布分别确认 |
+| 整理并读回候选 | Runtime 在 D1 记录调用和预算，宿主经 D2 核对调用内容，用 Wiki 重放原回复 | 原任务、原调用身份、材料版本、生成依据及按需绑定的定义版本 |
+| 保存草稿或提案 | 工作台在 D1 保存正文、引用与修订或提案记录 | 绑定原材料版本和出处，更新提案还绑定基础修订 |
+| 审阅后发布到 Ledger | 工作台在 D1 记录发布状态，经 Ledger 将发布文档写入 D2 | 指定修订、审阅记录和发布内容版本可相互核对 |
 | 按需生成检索索引 | 工作台通过索引适配管理 D7 | 来源内容版本、定义版本、索引配置和构建版本；过期投影不伪装成最新 |
 | 按需用于正式知识与生产 | K 管 D4、P 管 D5、Hand 管 D6，各自调用 Ledger | 知识版本、生产运行、机器任务及成果版本分别关联；执行成功不自动等于验收或知识生效 |
 
@@ -161,4 +164,4 @@ D1 内的同库协作按既有事务合同进行；D1、D2、Git 和 K/P/Hand �
 
 [技术 → 仓库应用图与六张表](TECHNICAL_ROADMAP.md#technology-usage-tables) · [按仓库反查数据归属](TECHNICAL_ROADMAP.md#repository-storage) · [九仓协作关系](ARCHITECTURE_MAPS.md#repositories)
 
-旧交付流程图保留为[流程参考](diagrams/knowledge-delivery-storage.svg)；当前数据库视角以本页图与七张表为入口。这里公开的是已确认的仓库名称和职责，不包含私有正文、部署路径或凭据。
+旧[交付流程图](diagrams/knowledge-delivery-storage.svg)中的“正文版本 → D2”是设计示意。核对现行草稿与发布流程时请使用[上面的存储说明](#d2)。这里公开的是已确认的仓库名称和职责，不包含私有正文、部署路径或凭据。
