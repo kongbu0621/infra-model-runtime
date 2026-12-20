@@ -32,6 +32,11 @@
 - **查列表。** [`list_calls(namespace, after=None, limit=32)`](../src/infra_model_runtime/model.py) 按单个命名空间内的 `request_id` 升序分页，预算覆盖全库。将本页最后一个编号作为 `after`，下一页只取比它大的编号。翻页期间若有新请求排在游标之前，后续页会漏掉它。页内任一条被拒读时，整次查询失败，不能按空页处理。
 - **查首答。** 列表中的每一项都是 `CallState`。已发放的请求在捕获响应前和捕获后尚未结算时，列表记录可能完全相同。用原 `namespace` 和 `request_id` 查 [`status`](../README.md#切换模型后如何核对首答) 的 `response_captured`。对于封存旧调用，Runtime 可能报 `NOT_FOUND`，仍须到宿主的历史入口核对。
 
+**执行名额空闲，为什么登记新请求仍报 `LIMIT`？** 假设 `max_queued=1`，库里只有一条已过绝对截止时间的请求。只要 `call.issued` 和 `call.cancelled` 都为假，它仍占着唯一的排队位置。此时 `budget().execution_occupied` 为 0，在另一个命名空间用 [`submit`](../src/infra_model_runtime/model.py) 登记新请求也会报 `LIMIT`。重开库和 `recover` 都不会自动取消原请求。
+
+- **先核对截止时间。** 发放事务提交前报 `EXPIRED`，可能只是本次 `run` 的等待时间已用完。原请求仍在期限内、未发放且未取消时，可用原编号再次执行 `run`，重新检查[发放条件](R2_CONTRACT.md#状态预算与恢复)。已发放的请求不会重发。即使后来确认 `not_sent`，`budget().issued_calls` 仍计一次发放。
+- **再核对登记容量。** 取消未发放的请求会腾出排队位置。原记录仍计入 `max_requests`，输入、请求体和为响应预留的 256 KiB 仍计入 [`max_payload_bytes`](R2_CONTRACT.md#内容与容量)。R3 接续[封存历史](R3_CLOSED_HISTORY.md)时，这两项还要分别加上旧账的 `request_count` 和 `payload_reserved`。
+
 **怎样核对本地结算后的用量？** 先确认 `call.observation_revision` 大于 0。下面假设一次 Chat 调用预留 32 个输出 token，已完整捕获 HTTP 200，除列出的变化外，响应和输出均合格。
 
 - **缺少用量。** `usage_status` 为 `missing`，`call.output_units` 为空。调用已终结并释放执行名额，可按读权交付原文。用量尚未定案，`call.output_reserved` 仍为 32。
