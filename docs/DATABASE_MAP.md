@@ -6,7 +6,7 @@
 
 [打开高清原图，点击放大](https://github.com/kongbu0621/infra-model-runtime/raw/5e9a05d62b1a11f276df93ac182231a439b26557/docs/diagrams/knowledge-database-map.png) · [SVG](diagrams/knowledge-database-map.svg) · [Mermaid 图源](diagrams/knowledge-database-map.mmd) · [生成说明](diagrams/KNOWLEDGE_DIAGRAMS.md#database-map)
 
-图中从存储展开参与者，**箭头不表示数据流向或可以直接连接数据库**。实线表示组件管理所属记录的规则及写入；虚线表示通过管理者接口、宿主端口使用数据，或交回结果由宿主保存。计划/可选状态写在节点及线上，线型不代表实现状态。公共组件可以供其他宿主复用。
+图中从存储展开参与者，**箭头不表示数据流向或可以直接连接数据库**。实线表示组件管理所属记录的规则及写入；虚线表示通过管理者接口、宿主端口使用数据，或交回结果由宿主保存。图中的计划和可选标注保留制图时点，当前组件范围见[版本说明](ARCHITECTURE_MAPS.md)。公共组件可以供其他宿主复用。
 
 - **D1 共库、分记录归属：** 工作台与 Runtime 按既有同库事务合同协作；语义组件计划经宿主适配落库。共享连接不允许任意跨组件改表。
 - **D2 按内容版本关联：** Ledger 保存准确字节，业务状态留在相应状态库；一个逻辑 D2 可以对应不同宿主绑定的物理实例。
@@ -17,7 +17,7 @@
 
 ## 每组存储的一对多说明
 
-一张表对应一个存储中心，一行对应图中的一条连线。每行同时说明记录内容和访问方式，避免把“通过接口引用”理解成“直接改别人数据库”。Wiki、语义组件与新增检索/业务接入仍待实现；已有接口不等于本工作区已经安装和接通全部流程。
+一张表对应一个存储中心，一行对应图中的一条连线。每行同时说明记录内容和访问方式，避免把“通过接口引用”理解成“直接改别人数据库”。Wiki 和语义组件已有基础合同，新增检索与业务适配仍须分项验收。已有接口不等于本工作区已经安装和接通全部流程。
 
 [D1 宿主协调 SQLite](#d1) · [D2 Ledger 内容 SQLite](#d2) · [D3 经验 Git 与文件](#d3) · [D4 K 知识状态库](#d4) · [D5 P 生产状态库](#d5) · [D6 Local Hand 执行存储](#d6) · [D7 派生检索索引](#d7)
 
@@ -27,14 +27,50 @@
 
 工作台与 Runtime 在现有合同下协作；新增语义记录计划复用宿主存储适配。Wiki 返回的候选关联也由宿主保存。共享数据库保留各组件的记录所有权和接口边界。
 
+**调用列表只有一条，预算为什么计了三次？** 例如，R3 通过 [`ClosedHistory`](R3_CLOSED_HISTORY.md) 接续两次已发放、已结清的旧调用，随后在同一库中登记并发放一次新调用。`budget().issued_calls` 为 3，Runtime 的 `list_calls` 只列出新调用。Runtime 接收封存来源摘要、累计用量和容量占用，宿主保留逐笔旧记录。工作台可按读权合并展示新旧记录。
+
+- **查列表。** [`list_calls(namespace, after=None, limit=32)`](../src/infra_model_runtime/model.py) 按单个命名空间内的 `request_id` 升序分页，预算覆盖全库。将本页最后一个编号作为 `after`，下一页只取比它大的编号。翻页期间若有新请求排在游标之前，后续页会漏掉它。页内任一条被拒读时，整次查询失败，不能按空页处理。
+- **查首答。** 列表中的每一项都是 `CallState`。已发放的请求在捕获响应前和捕获后尚未结算时，列表记录可能完全相同。用原 `namespace` 和 `request_id` 查 [`status`](../README.md#切换模型后如何核对首答) 的 `response_captured`。对于封存旧调用，Runtime 可能报 `NOT_FOUND`，仍须到宿主的历史入口核对。
+
+**执行名额空闲，为什么登记新请求仍报 `LIMIT`？** 假设 `max_queued=1`，库里只有一条已过绝对截止时间的请求。只要 `call.issued` 和 `call.cancelled` 都为假，它仍占着唯一的排队位置。此时 `budget().execution_occupied` 为 0，在另一个命名空间用 [`submit`](../src/infra_model_runtime/model.py) 登记新请求也会报 `LIMIT`。重开库和 `recover` 都不会自动取消原请求。
+
+- **先核对截止时间。** 发放事务提交前报 `EXPIRED`，可能只是本次 `run` 的等待时间已用完。原请求仍在期限内、未发放且未取消时，可用原编号再次执行 `run`，重新检查[发放条件](R2_CONTRACT.md#状态预算与恢复)。已发放的请求不会重发。即使后来确认 `not_sent`，`budget().issued_calls` 仍计一次发放。
+- **再核对登记容量。** 取消未发放的请求会腾出排队位置。原记录仍计入 `max_requests`，输入、请求体和为响应预留的 256 KiB 仍计入 [`max_payload_bytes`](R2_CONTRACT.md#内容与容量)。R3 接续[封存历史](R3_CLOSED_HISTORY.md)时，这两项还要分别加上旧账的 `request_count` 和 `payload_reserved`。
+
+**怎样核对本地结算后的用量？** 先确认 `call.observation_revision` 大于 0。下面假设一次 Chat 调用预留 32 个输出 token，已完整捕获 HTTP 200，除列出的变化外，响应和输出均合格。
+
+- **缺少用量。** `usage_status` 为 `missing`，`call.output_units` 为空。调用已终结并释放执行名额，可按读权交付原文。用量尚未定案，`call.output_reserved` 仍为 32。
+- **报告输出 32，缺少响应 `id`。** 用量字段一致，`usage_status` 为 `known`，预留归零。但 `call.terminal` 和 `call.usage_final` 都为假，调用仍占用执行名额。
+- **报告输出 25，总数与输入加输出不符。** `usage_status` 为 `invalid`。调用已终结，按下界计入 25，保留 7，用量尚未定案。
+- **报告输出 33，用量字段一致。** `usage_status` 为 `known`，调用已终结，用量定案。全额计入 33，预留归零。
+
+后两例都报 `USAGE_CONTRACT_VIOLATION`。`read_result` 无可交付结果，具备读权时仍可用 `read_payload` 核对响应字节。即使执行名额已释放，`budget().quarantined` 仍会阻止本库发放新调用。见[回包分类](../src/infra_model_runtime/model.py)、[用量及隔离测试](../tests/test_r2_model.py)和[预算结算](../src/infra_model_runtime/runtime.py)。
+
+**取消回执丢失后，怎样核对原调用？** R2 和 R3 都按 `namespace` 和 `request_id` 定位调用。只想查看进度时，用 `status(namespace, request_id)` 查 `call.cancelled`。它能说明本地是否已取消，但无法区分是哪次取消生效。
+
+- **登记回执。** 切换默认模型或取消后，用 `submit` 重放完全相同的 `Generation` 仍会返回原登记回执。同一调用若改用另一个合法的截止时间，或只调换 `allowed_profiles` 的顺序，都会报 `CONFLICT`。
+- **管理回执。** 假设批准模型时用了编号 `shared`，随后执行 `cancel("ns", "k", "shared")`。此时 [`control_status("shared")`](../src/infra_model_runtime/model.py) 仍返回那次批准的回执。若该编号只用于取消，查询管理回执会报 `NOT_FOUND`。
+- **取消回执。** 若仍要完成取消，按原样重放 [`cancel("ns", "k", "shared")`](../src/infra_model_runtime/runtime.py)。这是写操作。原事务已提交时返回原回执，未提交时本次可能首次写入。核对 `operation` 为 `cancel` 且 `identity` 为 `("ns", "k", "shared")`。每次调用最多记录 8 个不同的取消编号，满额后仍可重放已有编号。
+
+**撤销批准的回执丢失后，能直接重试吗？** 先用原管理编号查 [`control_status`](R2_CONTRACT.md#操作与约束)，与原命令核对。批准和撤销的回执中，`operation` 都是 `application`，`revision` 都是 1。仅凭这两个字段无法判断哪次批准仍有效。
+
+假设 `revoke("withdraw", "local")` 报错且 `commit_state` 为 `unknown`，随后有人重新批准了 `local`。若原撤销已提交，原样重放只返回原回执。若 `control_status("withdraw")` 报 `NOT_FOUND`，重试可能首次执行撤销，使新批准失效。只想查记录时不要调用 `revoke`。
+
+**撤销批准后，原请求还会发送吗？** 撤销批准不会取消原调用。假设其他发放条件都满足，先看撤销生效时发放事务是否已经提交。
+
+- **先撤销。** 排队请求的 `run` 会报 `DENIED`。用新编号重新批准同一目标后，原请求仍绑定旧批准，[`run` 会报 `STALE`](../tests/test_r2_model.py)。
+- **先发放。** 即使撤销发生在 HTTP 请求发出之前，原执行者仍可能发送一次。按原调用编号核对 `send_state` 和[结算记录](R2_CONTROL_REVIEW.md)。尚未捕获响应时，不能推断请求没有发出。
+
+**取消后仍要查发放和结算记录。** `call.cancelled` 为真时，再查 `call.issued`。发放前取消会阻止发送。发放后取消不能证明远端已停，也不会释放未决占用。原调用尚无成功结果时，R3 的 `read_result` 报 `UNAVAILABLE`。已有成功结果时，当前读取报 `CANCELLED`，具备读权且副本完好时仍可用 `read_result(..., history=True)` 核对原文。见[取消与重复运行](R3_HOSTED_CONTRACT.md#取消与重复运行)。
+
 对应图中 **4 条连线**：
 
 | 相关仓库（类型） | 与这组存储的关系 | 管理、保存或使用什么 | 访问方式与边界 |
 | --- | --- | --- | --- |
-| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **管理：业务、任务、修订与采用** | 管理材料登记、稿件修订、权限、任务、策略、审阅发布及采用记录；通过内容版本引用关联 D2。 | 宿主提供数据库连接与事务组装；业务管理权不等于可任意修改 Runtime 或其他组件的表。 |
-| [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **管理：调用身份、状态、预算与恢复** | 管理原调用身份、状态、用量、预算占用/结算和恢复记录。 | 已有同库事务合同；业务与调用状态按合同协调。准确输入输出经宿主内容端口保存 D2。 |
-| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **计划管理：定义、关系、血缘记录** | 计划管理版本化定义、概念关系、证据关联与血缘记录，引用 D2 的准确材料。 | 组件待实现；通过明确存储接口落到宿主库，首次写入同时交付格式、迁移和恢复合同。 |
-| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **计划交回：候选依据由宿主保存** | 返回候选、引用映射、目标基础修订与生成依据，由工作台记录任务和修订关联。 | 不直接写 D1，也不拥有另一套稿件状态。需要上下文时经宿主获取获准输入。 |
+| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **管理：业务、任务、修订与采用** | 管理材料登记、草稿与提案正文、修订、权限、任务、策略、审阅发布及采用记录。来源引用关联 D2 的材料版本。 | 宿主提供协调库路径和锁。应用通过受限事务端口操作声明范围内的业务记录，不直接改写 Runtime 表。 |
+| [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **管理：调用身份、状态、预算与恢复** | 管理原调用身份、状态、用量、预算占用/结算和恢复记录。 | R3 在 D1 暂存输入、协议请求体和捕获响应。D2 副本的写入与读回在事务外进行，D1 记录确认状态。 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **计划管理：定义、关系、血缘记录** | 计划管理版本化定义、概念关系、证据关联与血缘记录，引用 D2 的准确材料。 | 关系持久化仍待实现。通过明确存储接口落到宿主库，首次写入同时交付格式、迁移和恢复合同。 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **交回候选与引用映射** | Wiki 可返回绑定基础修订的候选，宿主记录任务、生成依据和修订关联。 | 不直接写 D1，也不拥有另一套稿件状态。需要上下文时经宿主获取获准输入。 |
 
 <a id="d2"></a>
 
@@ -42,15 +78,28 @@
 
 Ledger 管理稳定内容身份、不可变版本、来源引用和操作回执。其他组件使用 Ledger 接口、宿主内容端口或准确版本引用。图中一个 D2 不表示所有应用和机器都访问同一个数据库文件。
 
+**保存草稿与发布文档分两步核对。** 工作台保存研究草稿、人工修订和更新提案时，把正文与对应回执写入 D1。D2 中的原始模型回复可能包含这些文字，但不能据此认定已保存草稿。以 Ledger 为发布目标时，工作台在 D1 登记发布计划，执行发布时才把指定修订及审阅记录组成的文档写入 D2。图中工作台与 D2 相连的“稿件”指这类发布内容。
+
+**回执丢失后，先核对 D1 是否已确认响应副本。** 假设 D2 已写入完整响应，用 `status` 查到 `code` 为 `OK`、`call.observation_revision` 为 0。若 D1 的 `content-confirm` 事务报 `commit_state=unknown`，提交和回滚都有可能。具备读权时，用原调用身份查 R3 的 `read_payload(..., "response")`。
+
+- 报 `CONTENT_PENDING` 时，D1 尚未确认。即使 D2 已写入，也要沿原内容身份读回确认。
+- 读到原始字节时，D1 已确认。结算提交前，`read_result(..., history=True)` 仍报 `UNAVAILABLE`。
+
+两种情况都可用 `recover` 核对响应并接续结算。见[确认事务提交前后测试](../tests/test_r3_confirmation_commit.py)和[内容写入后丢回执测试](../tests/test_r3_tool_delivery.py)。
+
+**结算成功后还要核对三份副本。** 在三份外部副本中，R3 的 [`recover`](../src/infra_model_runtime/hosted.py) 只核对响应。`read_result` 交付前还会依次读回 `input`、`wire` 和 `response`，历史读取也一样。例如，已确认的请求体副本丢失而响应仍完好时，结算可以成功，读取结果却会报 `INTEGRITY_FAILURE`。若已确认的响应副本丢失或内容不符，[`recover` 也会报 `INTEGRITY_FAILURE`](../tests/test_r3_hosted.py)。保留现场核查，禁止用暂存内容重建已确认的副本或另发请求。
+
+**相同的响应字节也可能对应不同的捕获状态。** 例如，完整响应体恰好为 256 KiB。若服务在末尾多返回一个空格，当前[传输实现](../src/infra_model_runtime/transport.py)只保留前 256 KiB。两份副本的长度和内容摘要相同，后一份的 `capture_complete` 为假。即使这些字节能解析成合法 JSON，也不能据此交付首答。
+
 对应图中 **8 条连线**：
 
 | 相关仓库（类型） | 与这组存储的关系 | 管理、保存或使用什么 | 访问方式与边界 |
 | --- | --- | --- | --- |
 | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger)<br/>Public | **管理：内容身份、版本、字节与回执** | 在内容库保存元数据、准确字节、来源引用与读写回执，提供 create/append/read 等内容操作。 | 当前公共 SQLite 实现用 payloads BLOB 保存内容。保存成功确认内容事实，不决定稿件发布或知识生效。 |
-| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **接口读写：材料、模型内容与稿件** | 保存或读回原材料、实际模型输入输出、研究稿正文；D1 的业务记录引用对应 D2 版本。 | 已有内容接口；新 Wiki 候选接入仍待实现。正文变化创建新版本，不静默改写历史版本。 |
-| [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **端口读写：准确请求与返回内容** | 经宿主内容端口固定和核对实际请求及响应，使恢复仍使用原内容版本。 | 不直接操作 Ledger 内部表；调用状态与预算仍属于 D1，不在 D2 再建竞争调用账本。 |
-| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **计划交回：草稿、摘要与更新提案** | 从宿主获得获准材料，返回草稿、摘要和更新提案；宿主负责把准确结果保存到 D2。 | 没有独立正文库，不直接连 D2；候选的保存、采用和发布由宿主分别处理。 |
-| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **计划引用：关系证据及来源版本** | 语义关系绑定具体材料版本、片段或稿件修订；需要内容核对时由宿主提供读取能力。 | 关系及血缘记录归 D1；引用 D2 不等于复制可编辑正文，也不授予直接写库权限。 |
+| [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench)<br/>Private | **接口读写：材料、模型内容与稿件** | 按准确版本保存或读回原材料、模型调用内容及发布到 Ledger 的文档。 | 工作台在 D1 记录发布进度，单独保存草稿不会在 D2 创建发布版本。 |
+| [infra-model-runtime](https://github.com/kongbu0621/infra-model-runtime)<br/>Public | **端口读写：准确请求与返回内容** | R3 发放前经宿主端口确认输入和协议请求体，捕获后另行确认响应。 | 请求体存在不能证明已发送，响应存在不能证明已收全或已结算。沿[原调用](R3_HOSTED_CONTRACT.md#正常链及失败接续)核对 D1。 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core)<br/>Public | **交回带引用的候选** | 工作台按需把候选保存为 D1 中的草稿或提案。图中经宿主把摘要等内容交给 D2 的计划仍须另验。 | 没有独立正文库，不直接连 D2；候选的保存、采用和发布由宿主分别处理。 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics)<br/>Public | **核对证据与来源版本** | 宿主按权限独立读回原件，交给语义组件核对版本、全文摘要和摘录字节。 | 关系及血缘持久化计划由宿主适配 D1。引用 D2 不授予写库权限。 |
 | [domain-operational-knowledge-core](https://github.com/kongbu0621/domain-operational-knowledge-core)<br/>Public | **接口读写：知识材料与准确版本** | 保存或读回正式知识所引用的材料和内容，K 的审查、有效性及采用记录引用准确版本。 | 使用 K 配置绑定的 Ledger 实例；生命周期状态属于 D4，不由 Ledger 判定。 |
 | [control-production-plane](https://github.com/kongbu0621/control-production-plane)<br/>Public | **接口读写：成果归档与版本读回** | 通过已有适配归档成果，并按指定版本读回；生产运行与验收记录引用这些内容。 | 使用 P 配置绑定的 Ledger；验收事实属于 D5，归档成功不等于成果验收通过。 |
 | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand)<br/>Public | **可选接口：封存结果与证据归档** | 按配置将已封存的结果和证据归档，并保留准确内容引用供调用方核对。 | Ledger 归档可选；机器任务状态和工作文件仍归 D6，不因归档而合并为一个库。 |
@@ -131,8 +180,9 @@ D7 是检索结构的逻辑角色，不代表必须新增一台数据库服务�
 | --- | --- | --- |
 | 经验正文产生新修订 | 经验库维护 D3 Git/文件 | 固定 Git 提交、文件路径和摘要 |
 | 工作台导入获准版本 | 经 Ledger 保存 D2；工作台在 D1 登记材料 | D1 材料记录引用 D2 的准确内容版本及 D3 来源 |
-| 模型整理出候选 | Runtime 在 D1 保存调用/预算；宿主将准确输入输出与候选内容保存 D2 | 原任务、原调用身份、材料版本、定义版本和生成依据 |
-| 保存并采用稿件修订 | 工作台管理 D1 修订及业务状态，正文保存在 D2 | 稿件修订引用准确正文；生成、保存、采用、审阅、发布分别确认 |
+| 整理并读回候选 | Runtime 在 D1 记录调用和预算，宿主经 D2 核对调用内容，用 Wiki 重放原回复 | 原任务、原调用身份、材料版本、生成依据及按需绑定的定义版本 |
+| 保存草稿或提案 | 工作台在 D1 保存正文、引用与修订或提案记录 | 绑定原材料版本和出处。更新提案还记录[生成时选定的基础修订和登记时的当前修订](TECHNICAL_ROADMAP.md#draft-revisions) |
+| 审阅后发布到 Ledger | 工作台在 D1 记录发布状态，经 Ledger 将发布文档写入 D2 | 指定修订、审阅记录和发布内容版本可相互核对 |
 | 按需生成检索索引 | 工作台通过索引适配管理 D7 | 来源内容版本、定义版本、索引配置和构建版本；过期投影不伪装成最新 |
 | 按需用于正式知识与生产 | K 管 D4、P 管 D5、Hand 管 D6，各自调用 Ledger | 知识版本、生产运行、机器任务及成果版本分别关联；执行成功不自动等于验收或知识生效 |
 
@@ -146,4 +196,4 @@ D1 内的同库协作按既有事务合同进行；D1、D2、Git 和 K/P/Hand �
 
 [技术 → 仓库应用图与六张表](TECHNICAL_ROADMAP.md#technology-usage-tables) · [按仓库反查数据归属](TECHNICAL_ROADMAP.md#repository-storage) · [九仓协作关系](ARCHITECTURE_MAPS.md#repositories)
 
-旧交付流程图保留为[流程参考](diagrams/knowledge-delivery-storage.svg)；当前数据库视角以本页图与七张表为入口。这里公开的是已确认的仓库名称和职责，不包含私有正文、部署路径或凭据。
+旧[交付流程图](diagrams/knowledge-delivery-storage.svg)中的“正文版本 → D2”是设计示意。核对现行草稿与发布流程时请使用[上面的存储说明](#d2)。这里公开的是已确认的仓库名称和职责，不包含私有正文、部署路径或凭据。

@@ -24,7 +24,7 @@
 
 本知识库由 **7 个 Public 组件仓库 + 2 个 Private 应用／内容仓库**协作。下图与职责表列出这 9 个仓库；私有仓库链接需要相应访问权限，公共组件可由其他宿主独立复用。
 
-实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署；两个新组件仍待实现。
+实线表示已有接口或机制；虚线按文字标明计划接入或按需组合。箭头表示调用或委托，结果通过对应接口返回。图中包含目标职责，已有组件接口不代表工作台已经完成全部接入或部署。图中阶段保留制图时点，Wiki 和语义组件的[源码候选及适用范围](docs/ARCHITECTURE_MAPS.md)见正文。
 
 [![知识库相关仓库协作关系图：7 个 Public 组件与 2 个 Private 仓库](docs/diagrams/knowledge-repositories.svg)](https://github.com/kongbu0621/infra-model-runtime/raw/5e9a05d62b1a11f276df93ac182231a439b26557/docs/diagrams/knowledge-repositories.png)
 
@@ -38,8 +38,8 @@
 | --- | --- | --- |
 | Private | [knowledge-intake-workbench](https://github.com/kongbu0621/knowledge-intake-workbench) | 业务宿主：材料、阅读、搜索、编辑、权限、任务策略、质量验收、采用与发布；提供模型、内容、语义查询及存储适配 |
 | Private | [engineering-experience](https://github.com/kongbu0621/engineering-experience) | 保存经验正文、成功与失败案例、适用条件、证据和 Git 修订；经验收录不自动完成 K 准入 |
-| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 待实现：组织获准证据、生成草稿候选、组装与检查引用、提出绑定基础修订的更新提案；候选由宿主保存和采用 |
-| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 待实现：定义版本、概念关系、证据关联、血缘及影响查询；具体含义与采用规则由业务层定义 |
+| Public | [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 候选版组装带引用的片段，支持绑定基础版本和重放。宿主保存与采用，语义充分性另核 |
+| Public | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 候选版提供版本化定义、证据核对和给定关系集内的影响查询。具体含义与采用由业务层决定 |
 | Public | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 正式运行知识的审查、生效、采用、反馈、修订与退役；按需接入，不是普通阅读的前置 |
 | Public | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 生产目标、任务尝试、执行协调、验收和接续；已有 K、Local Hand、Ledger 适配，不据此推断工作台生产链已接通 |
 | Public | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 获准机器任务的执行、状态、结果与封存证据；可以经 P 或由应用按需直接委托 |
@@ -232,22 +232,42 @@ flowchart TB
 
 ## 与其他组件的关系
 
-以下区分已有公共机制和未来组合方向。R2/R3 的实现与验证以本仓合同和记录为准；两个新组件仍处于初始化阶段，尚未接入。独立使用不要求同时部署表中的其他组件。
+以下区分已有公共机制和未来组合方向。R2/R3 的实现与验证以本仓合同和记录为准。Wiki 与语义接口由宿主按需组合。独立使用不要求同时部署表中的其他组件。
 
 | 组件或仓库 | 主要职责 | 与本仓的关系及状态 |
 | --- | --- | --- |
 | **infra-model-runtime** | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 本仓拥有逐调用事实与用量；调用完成不等于内容正确或业务采用 |
 | 业务应用或 Agent | 选材许可、任务策略与持久接续、质量验收和最终采用 | 可委托 Wiki 核心执行有限配方，经宿主端口进入本仓；业务任务状态不转给生成库 |
 | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 宿主可通过内容端口保存准确输入和输出；内容归档与 Runtime 调用账分别核对 |
-| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 整理获准材料，生成带证据的草稿与绑定基础修订的更新提案 | 计划经宿主模型端口消费 Runtime；Wiki 核心组织材料和有界生成步骤，调用器及账本不重复建设，接入待实现 |
-| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 提供语义定义版本、概念与关系、证据关联、血缘及查询机制 | 计划为宿主提供指定版本的语义上下文；确定性语义查询无需强制调用模型，接入待实现 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 按获准片段生成提示，组装带引用的候选，可绑定基础修订 | 工作台登记提示，在结算时用 Wiki 校验候选，读取时重放已通过校验的回复。重放无需再调用模型 |
+| [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 核对版本化定义、原文片段及给定关系集内的影响范围 | 宿主提供原件和可见关系。核对原文无需调用模型，关系持久化和自动维护仍待适配 |
 | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 可由应用组织模型辅助候选；正式知识审查与生命周期归 K，不由模型响应自动触发 |
 | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 可按需接入模型执行；生产任务协调和验收归 P，逐调用身份/用量归 Runtime，具体适配另验 |
 | [infra-local-hand](https://github.com/kongbu0621/infra-local-hand) | 执行获准机器任务，返回原任务状态、结果与封存证据 | 负责受限机器执行；模型调用可独立发生，也可位于获准任务内部，不混同两类任务身份 |
 
 组件通过公共接口组合，各自保存其负责的状态和事实。Runtime 的调用完成、Ledger 的材料保存以及应用的业务验收，是需要分别核对的结果。
 
-新增的 Wiki 与语义关系为设计接缝，不能继承其他组件的验收结论。业务应用拥有材料权限、内容修订与采用规则；业务领域定义具体语义。Wiki 核心计划单向使用语义组件的轻量合同，组件分仓不要求独立服务、重复数据库或共享可变业务状态。
+[Wiki 核心直接依赖语义组件](docs/ARCHITECTURE_MAPS.md#repositories)。Runtime 的[运行依赖](pyproject.toml)为空。宿主有使用固定回复的隔离集成记录，实际模型效果和部署需另验。应用负责材料权限、内容修订、术语含义和采用规则。
+
+### 切换模型后如何核对首答
+
+在原库用原 `namespace` 和 `request_id` 查 [`status`](docs/R2_CONTRACT.md)。`provider_model` 来自登记时冻结的配置。服务自报的模型名需另查原响应的 `model` 字段。以下查询以具备相应读权为前提。只查旧记录时不要调用 `run`，它可能首次发送排队任务。
+
+| 原调用的状态 | 如何核对 |
+| --- | --- |
+| `call.issued` 为假 | 尚未发放。R2 登记后即可按读权核对输入和请求体。R3 在相应副本确认前读取会得到 `CONTENT_PENDING` |
+| 已发放，`response_captured` 为假 | 没有持久捕获，读取响应会得到 `UNAVAILABLE`。不能推断请求没发出去，保留原占用 |
+| 已捕获，`call.observation_revision` 为 0 | 尚未提交本地结算。即使 `code` 为 `OK`，也可能[仍在等待内容确认](docs/DATABASE_MAP.md#d2) |
+| 已捕获，`call.observation_revision` 大于 0 | 已记录本次观察。再查 `call.terminal` 和 `call.usage_final`，分别判断调用是否终结、用量是否定案 |
+
+- **请求和回包。** 用 `read_payload` 核对 `input`、`wire`、`response`。空字节可能来自明确未发送（`not_sent`）、发送情况未明（`maybe_sent`）或已收到响应（`response_received`）。用 `send_state` 判断发送进度，用 `capture_complete` 判断捕获是否完整。不能把空字节当作首答或零消耗的依据。
+- **首答原文。** 用 `read_result(..., history=True)` 读取获准交付的历史文本，对原样编码的 UTF-8 字节计算 SHA-256，与 `status(...).call.result_sha256` 比对。[当前协议](src/infra_model_runtime/protocol.py)取 Chat 唯一选项的助手正文。Responses 按返回顺序拼接助手消息中的所有 `output_text` 文本，段间不加分隔符，不能只取第一段。
+- **用量。** `usage_status` 是 Runtime 对捕获内容的[解析结果](src/infra_model_runtime/protocol.py)。即使回包中有用量字段，HTTP 429 或捕获不完整时仍会显示 `missing`。结算后分别查[已计用量、剩余预留和执行名额](docs/DATABASE_MAP.md#d1)，不能把 `missing` 当成零消耗。
+- **恢复。** 用 `recover` 接续原捕获。它可写入确认和结算记录，不重发请求。没有捕获时无法补回首答。若恢复后返回 `DENIED`，须考虑[结算已提交、状态读取被拒](docs/R3_HOSTED_CONTRACT.md#正常链及失败接续)的情况。
+- **当前资格。** R3 用 `read_result(..., history=False)` 核对当前能否交付旧结果。仅切换默认路线时，仍按原目标和原批准核对。原目标配置改动后再恢复，若原批准一直有效，旧结果仍可能通过检查。
+- **批准回执。** [同一配置修订内也能更换批准](docs/JSON_AND_TOOL_CALLS.md#同一修订内更换批准)。`control_status` 能查到原批准回执，不能证明批准仍有效。撤销后用新编号批准同一目标，[R3 对原本可读的旧结果执行当前读取时会报 `STALE`](docs/JSON_AND_TOOL_CALLS.md#读取期间撤销批准)。[R2 独立入口](src/infra_model_runtime/runtime.py#L498-L508)读取结果时不复核模型批准，仍检查取消状态和应用读权。
+- **工作台的研究稿。** 读取研究稿返回 `PENDING` 时，先查原调用。例如，回复通过了 JSON 对象校验，却引用了本次任务中不存在的编号。即使 `code` 为 `OK`、调用已终结、用量已定案，工作台的当前和历史读取也都拒绝交付研究稿。具备读权且副本完好时，仍可用 R3 的 `read_result(..., history=True)` 核对助手原文。重放原请求不会修正引用。
+- **引用和采用。** 查阅已保存的引用无需调用模型，仍须核对读权。调用方按原材料版本逐条判断证据是否支持结论，历史可读不授予当前采用资格。
 
 ## 首版建设与验收
 
@@ -268,7 +288,7 @@ flowchart TB
 
 当前源码的包版本为 **`0.1.0a4`**，继续提供 R2 串行接口，并包含 R3 接缝；构建依赖以 [pyproject.toml](pyproject.toml) 为准。[R2 验证](docs/R2_VALIDATION.md)中的 `0.1.0a1` 是历史安装记录，不能用来选择当前构建产物。
 
-先核对当前 checkout 的来源提交，在仓库根目录使用本项目已有独立虚拟环境的 `python`。下列命令构建并替换该环境中的评估安装；业务环境的依赖升级另行处理。每次构建使用新目录，失败立即退出，避免安装残留旧包。同名 alpha 包也强制重装本次准确 wheel；隔离导入后显示版本与模块位置，再运行合成示例。构建阶段需要取得配置中固定的构建依赖，产品安装只使用生成的本地 wheel。
+先核对当前 checkout 的来源提交，在仓库根目录使用本项目已有独立虚拟环境的 `python`。下列命令构建并替换该环境中的评估安装；业务环境的依赖升级另行处理。每次构建使用新目录，失败立即退出，避免安装残留旧包。README 会写入 wheel 元数据。即使运行代码未变，也要按来源提交和整包摘要区分同名 alpha 包。强制重装本次准确 wheel；隔离导入后显示版本与模块位置，再运行合成示例。构建阶段需要取得配置中固定的构建依赖，产品安装只使用生成的本地 wheel。
 
 ```bash
 (
