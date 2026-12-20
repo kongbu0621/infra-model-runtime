@@ -29,6 +29,8 @@
 
 **输出预留归零仍可能占用执行名额。** 例如，Chat 请求的输出上限是 2,048，完整回包中的用量字段一致，报告已输出 2,048 个 token，却缺少响应 `id`。此时 `usage_status` 为 `known`，`call.output_reserved` 为零，但 `call.terminal` 和 `call.usage_final` 都为假。调用仍占用执行名额，不能据此重发。见[协议解析](../src/infra_model_runtime/protocol.py)和[预算结算](../src/infra_model_runtime/runtime.py)。
 
+**取消后仍要查发放和结算记录。** `call.cancelled` 为真时，再查 `call.issued`。发放前取消会阻止发送。发放后取消不能证明远端已停，也不会释放未决占用。原调用尚无成功结果时，R3 的 `read_result` 报 `UNAVAILABLE`。已有成功结果时，当前读取报 `CANCELLED`，具备读权且副本完好时仍可用 `read_result(..., history=True)` 核对原文。见[取消与重复运行](R3_HOSTED_CONTRACT.md#取消与重复运行)。
+
 对应图中 **4 条连线**：
 
 | 相关仓库（类型） | 与这组存储的关系 | 管理、保存或使用什么 | 访问方式与边界 |
@@ -44,12 +46,14 @@
 
 Ledger 管理稳定内容身份、不可变版本、来源引用和操作回执。其他组件使用 Ledger 接口、宿主内容端口或准确版本引用。图中一个 D2 不表示所有应用和机器都访问同一个数据库文件。
 
-**如何区分副本确认和结果交付。** 假设 D1 已捕获协议合格的完整回包，`status(...).code` 为 `OK`。获准读取历史的调用方可能遇到两个中断点。
+**回执丢失后，先核对 D1 是否已确认响应副本。** 假设 D2 已写入完整响应，用 `status` 查到 `code` 为 `OK`、`call.observation_revision` 为 0。若 D1 的 `content-confirm` 事务报 `commit_state=unknown`，提交和回滚都有可能。具备读权时，用原调用身份查 R3 的 `read_payload(..., "response")`。
 
-- D2 已写入响应，确认回执丢失。D1 仍未确认副本，读取 `response` 得到 `CONTENT_PENDING`。
-- D1 已确认副本，结算事务尚未提交。此时可以核对原响应字节，读取历史结果仍得到 `UNAVAILABLE`。
+- 报 `CONTENT_PENDING` 时，D1 尚未确认。即使 D2 已写入，也要沿原内容身份读回确认。
+- 读到原始字节时，D1 已确认。结算提交前，`read_result(..., history=True)` 仍报 `UNAVAILABLE`。
 
-两种情况都沿原身份用 `recover` 核对副本并接续结算。若已确认的响应副本丢失或内容不符，R3 报 `INTEGRITY_FAILURE`，保留现场核查，禁止用暂存内容重建或另发请求。见[丢失确认与交付测试](../tests/test_r3_tool_delivery.py)及[已确认内容缺失测试](../tests/test_r3_hosted.py)。
+两种情况都可用 `recover` 核对响应并接续结算。见[确认事务提交前后测试](../tests/test_r3_confirmation_commit.py)和[内容写入后丢回执测试](../tests/test_r3_tool_delivery.py)。
+
+**结算成功后还要核对三份副本。** 在三份外部副本中，R3 的 [`recover`](../src/infra_model_runtime/hosted.py) 只核对响应。`read_result` 交付前还会依次读回 `input`、`wire` 和 `response`，历史读取也一样。例如，已确认的请求体副本丢失而响应仍完好时，结算可以成功，读取结果却会报 `INTEGRITY_FAILURE`。若已确认的响应副本丢失或内容不符，[`recover` 也会报 `INTEGRITY_FAILURE`](../tests/test_r3_hosted.py)。保留现场核查，禁止用暂存内容重建已确认的副本或另发请求。
 
 **相同的响应字节也可能对应不同的捕获状态。** 例如，完整响应体恰好为 256 KiB。若服务在末尾多返回一个空格，当前[传输实现](../src/infra_model_runtime/transport.py)只保留前 256 KiB。两份副本的长度和内容摘要相同，后一份的 `capture_complete` 为假。即使这些字节能解析成合法 JSON，也不能据此交付首答。
 
