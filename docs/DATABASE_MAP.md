@@ -36,6 +36,12 @@
 
 后两例都报 `USAGE_CONTRACT_VIOLATION`。`read_result` 无可交付结果，具备读权时仍可用 `read_payload` 核对响应字节。即使执行名额已释放，`budget().quarantined` 仍会阻止本库发放新调用。见[回包分类](../src/infra_model_runtime/model.py)、[用量及隔离测试](../tests/test_r2_model.py)和[预算结算](../src/infra_model_runtime/runtime.py)。
 
+**取消回执丢失后，怎样核对原调用？** R2 和 R3 都按 `namespace` 和 `request_id` 定位调用。只想查看进度时，用 `status(namespace, request_id)` 查 `call.cancelled`。它能说明本地是否已取消，但无法区分是哪次取消生效。
+
+- **登记回执。** 切换默认模型或取消后，用 `submit` 重放完全相同的 `Generation` 仍会返回原登记回执。同一调用若改用另一个合法的截止时间，或只调换 `allowed_profiles` 的顺序，都会报 `CONFLICT`。
+- **管理回执。** 假设批准模型时用了编号 `shared`，随后执行 `cancel("ns", "k", "shared")`。此时 [`control_status("shared")`](../src/infra_model_runtime/model.py) 仍返回那次批准的回执。若该编号只用于取消，查询管理回执会报 `NOT_FOUND`。
+- **取消回执。** 若仍要完成取消，按原样重放 [`cancel("ns", "k", "shared")`](../src/infra_model_runtime/runtime.py)。这是写操作。原事务已提交时返回原回执，未提交时本次可能首次写入。核对 `operation` 为 `cancel` 且 `identity` 为 `("ns", "k", "shared")`。每次调用最多记录 8 个不同的取消编号，满额后仍可重放已有编号。
+
 **取消后仍要查发放和结算记录。** `call.cancelled` 为真时，再查 `call.issued`。发放前取消会阻止发送。发放后取消不能证明远端已停，也不会释放未决占用。原调用尚无成功结果时，R3 的 `read_result` 报 `UNAVAILABLE`。已有成功结果时，当前读取报 `CANCELLED`，具备读权且副本完好时仍可用 `read_result(..., history=True)` 核对原文。见[取消与重复运行](R3_HOSTED_CONTRACT.md#取消与重复运行)。
 
 对应图中 **4 条连线**：
