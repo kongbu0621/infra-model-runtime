@@ -262,11 +262,12 @@ flowchart TB
 
 - **请求和回包。** 用 `read_payload` 核对 `input`、`wire`、`response`。空字节可能来自明确未发送（`not_sent`）、发送情况未明（`maybe_sent`）或已收到响应（`response_received`）。用 `send_state` 判断发送进度，用 `capture_complete` 判断捕获是否完整。不能把空字节当作首答或零消耗的依据。
 - **首答原文。** 用 `read_result(..., history=True)` 读取获准交付的历史文本，对原样编码的 UTF-8 字节计算 SHA-256，与 `status(...).call.result_sha256` 比对。[当前协议](src/infra_model_runtime/protocol.py)取 Chat 唯一选项的助手正文。Responses 按返回顺序拼接助手消息中的所有 `output_text` 文本，段间不加分隔符，不能只取第一段。
-- **用量。** `usage_status` 描述回包中的用量字段。输出合格时用量仍可能缺失，[预留归零时调用也可能未决](docs/DATABASE_MAP.md#d1)。
+- **用量。** `usage_status` 是 Runtime 对捕获内容的[解析结果](src/infra_model_runtime/protocol.py)。即使回包中有用量字段，HTTP 429 或捕获不完整时仍会显示 `missing`。结算后分别查[已计用量、剩余预留和执行名额](docs/DATABASE_MAP.md#d1)，不能把 `missing` 当成零消耗。
 - **恢复。** 用 `recover` 接续原捕获。它可写入确认和结算记录，不重发请求。没有捕获时无法补回首答。若恢复后返回 `DENIED`，须考虑[结算已提交、状态读取被拒](docs/R3_HOSTED_CONTRACT.md#正常链及失败接续)的情况。
 - **当前资格。** R3 用 `read_result(..., history=False)` 核对当前能否交付旧结果。仅切换默认路线时，仍按原目标和原批准核对。原目标配置改动后再恢复，若原批准一直有效，旧结果仍可能通过检查。
 - **批准回执。** [同一配置修订内也能更换批准](docs/JSON_AND_TOOL_CALLS.md#同一修订内更换批准)。`control_status` 能查到原批准回执，不能证明批准仍有效。撤销后用新编号批准同一目标，[R3 对原本可读的旧结果执行当前读取时会报 `STALE`](docs/JSON_AND_TOOL_CALLS.md#读取期间撤销批准)。[R2 独立入口](src/infra_model_runtime/runtime.py#L498-L508)读取结果时不复核模型批准，仍检查取消状态和应用读权。
-- **引用和采用。** 即便 Runtime 能返回原文，工作台也会拒绝把引用编号无效的回复作为研究稿读回。查阅已保存的引用无需调用模型，仍须核对读权。调用方按原材料版本逐条判断证据是否支持结论，历史可读不授予当前采用资格。
+- **工作台的研究稿。** 读取研究稿返回 `PENDING` 时，先查原调用。例如，回复通过了 JSON 对象校验，却引用了本次任务中不存在的编号。即使 `code` 为 `OK`、调用已终结、用量已定案，工作台的当前和历史读取也都拒绝交付研究稿。具备读权且副本完好时，仍可用 R3 的 `read_result(..., history=True)` 核对助手原文。重放原请求不会修正引用。
+- **引用和采用。** 查阅已保存的引用无需调用模型，仍须核对读权。调用方按原材料版本逐条判断证据是否支持结论，历史可读不授予当前采用资格。
 
 ## 首版建设与验收
 

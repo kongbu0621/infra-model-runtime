@@ -27,7 +27,14 @@
 
 工作台与 Runtime 在现有合同下协作；新增语义记录计划复用宿主存储适配。Wiki 返回的候选关联也由宿主保存。共享数据库保留各组件的记录所有权和接口边界。
 
-**输出预留归零仍可能占用执行名额。** 例如，Chat 请求的输出上限是 2,048，完整回包中的用量字段一致，报告已输出 2,048 个 token，却缺少响应 `id`。此时 `usage_status` 为 `known`，`call.output_reserved` 为零，但 `call.terminal` 和 `call.usage_final` 都为假。调用仍占用执行名额，不能据此重发。见[协议解析](../src/infra_model_runtime/protocol.py)和[预算结算](../src/infra_model_runtime/runtime.py)。
+**怎样核对本地结算后的用量？** 先确认 `call.observation_revision` 大于 0。下面假设一次 Chat 调用预留 32 个输出 token，已完整捕获 HTTP 200，除列出的变化外，响应和输出均合格。
+
+- **缺少用量。** `usage_status` 为 `missing`，`call.output_units` 为空。调用已终结并释放执行名额，可按读权交付原文。用量尚未定案，`call.output_reserved` 仍为 32。
+- **报告输出 32，缺少响应 `id`。** 用量字段一致，`usage_status` 为 `known`，预留归零。但 `call.terminal` 和 `call.usage_final` 都为假，调用仍占用执行名额。
+- **报告输出 25，总数与输入加输出不符。** `usage_status` 为 `invalid`。调用已终结，按下界计入 25，保留 7，用量尚未定案。
+- **报告输出 33，用量字段一致。** `usage_status` 为 `known`，调用已终结，用量定案。全额计入 33，预留归零。
+
+后两例都报 `USAGE_CONTRACT_VIOLATION`。`read_result` 无可交付结果，具备读权时仍可用 `read_payload` 核对响应字节。即使执行名额已释放，`budget().quarantined` 仍会阻止本库发放新调用。见[回包分类](../src/infra_model_runtime/model.py)、[用量及隔离测试](../tests/test_r2_model.py)和[预算结算](../src/infra_model_runtime/runtime.py)。
 
 **取消后仍要查发放和结算记录。** `call.cancelled` 为真时，再查 `call.issued`。发放前取消会阻止发送。发放后取消不能证明远端已停，也不会释放未决占用。原调用尚无成功结果时，R3 的 `read_result` 报 `UNAVAILABLE`。已有成功结果时，当前读取报 `CANCELLED`，具备读权且副本完好时仍可用 `read_result(..., history=True)` 核对原文。见[取消与重复运行](R3_HOSTED_CONTRACT.md#取消与重复运行)。
 
