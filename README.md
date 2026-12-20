@@ -239,7 +239,7 @@ flowchart TB
 | **infra-model-runtime** | 管理模型配置、协议、逐调用身份与状态、用量预算、取消和恢复 | 本仓拥有逐调用事实与用量；调用完成不等于内容正确或业务采用 |
 | 业务应用或 Agent | 选材许可、任务策略与持久接续、质量验收和最终采用 | 可委托 Wiki 核心执行有限配方，经宿主端口进入本仓；业务任务状态不转给生成库 |
 | [infra-artifact-ledger](https://github.com/kongbu0621/infra-artifact-ledger) | 保存成果稳定身份、不可变版本、准确内容与来源关系 | 宿主可通过内容端口保存准确输入和输出；内容归档与 Runtime 调用账分别核对 |
-| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 按获准片段生成提示，组装带引用的候选，可绑定基础修订 | 宿主可将提示登记到 Runtime，取回原结果后交给 Wiki 组装。离线重放已有回复不再调用模型 |
+| [llm-wiki-core](https://github.com/kongbu0621/llm-wiki-core) | 按获准片段生成提示，组装带引用的候选，可绑定基础修订 | 工作台登记提示，在结算时用 Wiki 校验候选，读取时重放已通过校验的回复。重放无需再调用模型 |
 | [knowledge-semantics](https://github.com/kongbu0621/knowledge-semantics) | 核对版本化定义、原文片段及给定关系集内的影响范围 | 宿主提供原件和可见关系。核对原文无需调用模型，关系持久化和自动维护仍待适配 |
 | [domain-operational-knowledge-core（K）](https://github.com/kongbu0621/domain-operational-knowledge-core) | 管理正式运行知识的候选、明确审查、有效版本、采用、反馈及修订退休 | 可由应用组织模型辅助候选；正式知识审查与生命周期归 K，不由模型响应自动触发 |
 | [control-production-plane（P）](https://github.com/kongbu0621/control-production-plane) | 协调生产目标、任务尝试、执行、验证与接续 | 可按需接入模型执行；生产任务协调和验收归 P，逐调用身份/用量归 Runtime，具体适配另验 |
@@ -251,10 +251,11 @@ flowchart TB
 
 ### 切换模型后如何核对首答
 
-在原库用原 `namespace` 和 `request_id` 查 [`status`](docs/R2_CONTRACT.md)。核对登记时的配置修订、发放、响应捕获、终结和用量。查旧结果不要调用 `run`，未发放的任务仍可能首次发送。
+在原库用原 `namespace` 和 `request_id` 查 [`status`](docs/R2_CONTRACT.md)。核对登记时的配置修订、发放、响应捕获、终结和用量。返回的 `provider_model` 来自原任务冻结的配置。要查服务自报的模型名，需另看原响应中的 `model` 字段。查旧结果不要调用 `run`，未发放的任务仍可能首次发送。
 
 - **请求和回包。** 有历史读权时，用 `read_payload` 分别核对输入、协议请求体和已捕获的响应。请求体在发送前就能保存。响应可能为空、截断或包含错误，不能直接当作助手首答。
-- **结果和用量。** 用 `read_result(..., history=True)` 核对获准读取的历史结果。输出合格时用量仍可能缺失，输出不合格也可能已有消耗。已发放但结果未知时沿原身份核查，[接续原捕获](docs/R3_HOSTED_CONTRACT.md#正常链及失败接续)不重发，后续生成不能补作首答。
+- **结果。** 用 `read_result(..., history=True)` 核对获准读取的历史输出。即便 Runtime 能返回原文，工作台也会拒绝把含有无效引用的回复作为研究稿读回。已发放但结果未知时沿原身份核查，[接续原捕获](docs/R3_HOSTED_CONTRACT.md#正常链及失败接续)不重发，后续生成不能补作首答。
+- **用量。** `usage_status` 描述回包中的用量字段。另查 `call.terminal` 和 `call.usage_final` 判断调用是否终结、用量是否定案。输出合格时用量仍可能缺失，[预留归零时调用也可能未决](docs/DATABASE_MAP.md#d1)。
 - **引用和采用。** 调用方按当时的材料版本逐条判断证据是否支持结论。仅查阅已保存的引用无需模型调用，仍须核对读权。历史结果可读不授予当前采用资格。
 
 ## 首版建设与验收

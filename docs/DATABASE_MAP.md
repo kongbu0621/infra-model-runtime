@@ -27,6 +27,8 @@
 
 工作台与 Runtime 在现有合同下协作；新增语义记录计划复用宿主存储适配。Wiki 返回的候选关联也由宿主保存。共享数据库保留各组件的记录所有权和接口边界。
 
+**输出预留归零仍可能占用执行名额。** 例如，Chat 请求的输出上限是 2,048，完整回包中的用量字段一致，报告已输出 2,048 个 token，却缺少响应 `id`。此时 `usage_status` 为 `known`，`call.output_reserved` 为零，但 `call.terminal` 和 `call.usage_final` 都为假。调用仍占用执行名额，不能据此重发。见[协议解析](../src/infra_model_runtime/protocol.py)和[预算结算](../src/infra_model_runtime/runtime.py)。
+
 对应图中 **4 条连线**：
 
 | 相关仓库（类型） | 与这组存储的关系 | 管理、保存或使用什么 | 访问方式与边界 |
