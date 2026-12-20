@@ -52,6 +52,15 @@
 - **管理回执。** 假设批准模型时用了编号 `shared`，随后执行 `cancel("ns", "k", "shared")`。此时 [`control_status("shared")`](../src/infra_model_runtime/model.py) 仍返回那次批准的回执。若该编号只用于取消，查询管理回执会报 `NOT_FOUND`。
 - **取消回执。** 若仍要完成取消，按原样重放 [`cancel("ns", "k", "shared")`](../src/infra_model_runtime/runtime.py)。这是写操作。原事务已提交时返回原回执，未提交时本次可能首次写入。核对 `operation` 为 `cancel` 且 `identity` 为 `("ns", "k", "shared")`。每次调用最多记录 8 个不同的取消编号，满额后仍可重放已有编号。
 
+**撤销批准的回执丢失后，能直接重试吗？** 先用原管理编号查 [`control_status`](R2_CONTRACT.md#操作与约束)，与原命令核对。批准和撤销的回执中，`operation` 都是 `application`，`revision` 都是 1。仅凭这两个字段无法判断哪次批准仍有效。
+
+假设 `revoke("withdraw", "local")` 报错且 `commit_state` 为 `unknown`，随后有人重新批准了 `local`。若原撤销已提交，原样重放只返回原回执。若 `control_status("withdraw")` 报 `NOT_FOUND`，重试可能首次执行撤销，使新批准失效。只想查记录时不要调用 `revoke`。
+
+**撤销批准后，原请求还会发送吗？** 撤销批准不会取消原调用。假设其他发放条件都满足，先看撤销生效时发放事务是否已经提交。
+
+- **先撤销。** 排队请求的 `run` 会报 `DENIED`。用新编号重新批准同一目标后，原请求仍绑定旧批准，[`run` 会报 `STALE`](../tests/test_r2_model.py)。
+- **先发放。** 即使撤销发生在 HTTP 请求发出之前，原执行者仍可能发送一次。按原调用编号核对 `send_state` 和[结算记录](R2_CONTROL_REVIEW.md)。尚未捕获响应时，不能推断请求没有发出。
+
 **取消后仍要查发放和结算记录。** `call.cancelled` 为真时，再查 `call.issued`。发放前取消会阻止发送。发放后取消不能证明远端已停，也不会释放未决占用。原调用尚无成功结果时，R3 的 `read_result` 报 `UNAVAILABLE`。已有成功结果时，当前读取报 `CANCELLED`，具备读权且副本完好时仍可用 `read_result(..., history=True)` 核对原文。见[取消与重复运行](R3_HOSTED_CONTRACT.md#取消与重复运行)。
 
 对应图中 **4 条连线**：
