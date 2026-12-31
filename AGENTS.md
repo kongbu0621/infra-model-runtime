@@ -50,6 +50,8 @@
 
 当前接续为 R2 串行包候选，先读 docs/R2_CONTRACT.md、docs/R2_VALIDATION.md 与 docs/R2_CONTROL_REVIEW.md。运行/公共原候选安装保持 9536de7，新增测试 c3a4797；源码/安装各 141 项通过，新增三个方法包含 70 组后续控制与原调用结算组合。明确 recover 可先结算再因状态读权返回 DENIED，不得把读错误当作结算回滚。12 模块、原 wheel/RECORD 与环境保持，本轮无新运行修复或安装。历轮载荷分类、导出及旧库接续证据保持各自时点。消费者业务安装未变；后续按 R3 消费/迁移接续，所有新 PR 不自动合并。
 
+涉及配置、适配器、审批、切换、调用身份或计量的改动须符合[模型无关性](docs/ARCHITECTURE.md#模型无关性)，按[切换与恢复验收](docs/IMPLEMENTATION_PLAN.md#切换与恢复验收)附正反例。真实服务接入须单独授权。
+
 ## R1 历史基线
 
 先读 README、docs/REQUIREMENTS.md、docs/ARCHITECTURE.md、docs/IMPLEMENTATION_PLAN.md。当前为 R1 源码合同/事务原型；具体 API 与边界见 docs/R1_CONTRACT.md，准确验证见 docs/R1_VALIDATION.md、docs/R1_REVIEW.md、docs/R1_CAPACITY_REVIEW.md、docs/R1_CLEANUP_POLICY_REVIEW.md、docs/R1_STORAGE_REVIEW.md、docs/R1_CONNECTION_REVIEW.md 与 docs/R1_CONTROL_RECOVERY_REVIEW.md。当前 state/store 为 v2，拒绝旧合成布局；67 项源码检查通过；最新只补控制/结算的 64 组恢复检查，运行载荷保持 4398a55，尚未安装。没有网络发送、供应商实现、安装包或真实模型证据；不能直接替换应用现用 S1/S2。
